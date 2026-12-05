@@ -1,0 +1,2 @@
+warning: grok-4 isn't in the model catalog; ignoring --effort/--reasoning-effort low
+Error: Couldn't set model 'grok-4': Invalid params: "unknown model id". Run 'grok models' to see available models.

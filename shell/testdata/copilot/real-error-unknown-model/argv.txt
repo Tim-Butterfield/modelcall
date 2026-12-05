@@ -1,0 +1,1 @@
+copilot --model gpt-nonexistent-9 --output-format json --available-tools view,grep,glob --disable-builtin-mcps --no-custom-instructions --no-ask-user --no-auto-update < prompt

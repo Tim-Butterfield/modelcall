@@ -1,0 +1,3 @@
+{"type":"session.start","data":{"version":1,"producer":"copilot-agent","copilotVersion":"1.0.120","selectedModel":"gpt-nonexistent-9","reasoningEffort":"medium","contextTier":null,"remoteSteerable":false,"alreadyInUse":false,"providerRouting":{"capiEnabled":true,"defaultProvider":null,"registeredModel":null,"withdrawnModelIds":[]}}}
+{"type":"session.error","data":{"errorType":"query","message":"Execution failed: Model \"gpt-nonexistent-9\" is not available."}}
+{"type":"result","exitCode":1,"usage":{"premiumRequests":0,"totalApiDurationMs":0,"sessionDurationMs":781,"codeChanges":{"linesAdded":0,"linesRemoved":0,"filesModified":[]}}}

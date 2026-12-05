@@ -1,0 +1,27 @@
+# Compiled binaries and libraries
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Test binaries built with `go test -c`
+*.test
+
+# Coverage and profiling output
+*.out
+*.prof
+coverage.html
+
+# Go workspace files are local to a checkout; a library module never commits them
+go.work
+go.work.sum
+
+# Local environment files
+.env
+
+# Editor and OS files
+.idea/
+.vscode/
+*.swp
+.DS_Store

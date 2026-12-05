@@ -1,0 +1,22 @@
+{
+  "text": "OK",
+  "stopReason": "end_turn",
+  "usage": {
+    "input_tokens": 9672,
+    "cache_read_input_tokens": 2048,
+    "cache_creation_input_tokens": 0,
+    "output_tokens": 28,
+    "reasoning_tokens": 27,
+    "total_tokens": 11748
+  },
+  "num_turns": 1,
+  "modelUsage": {
+    "grok-4.7-build-fast": {
+      "inputTokens": 9672,
+      "outputTokens": 28,
+      "cacheReadInputTokens": 2048,
+      "cacheCreationInputTokens": 0,
+      "modelCalls": 1
+    }
+  }
+}

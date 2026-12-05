@@ -1,0 +1,1 @@
+REAL capture, GitHub Copilot CLI 1.0.120, macOS, 2026-12-04, sanitized as in real-answer-auto. Requested gpt-nonexistent-9: the CLI emitted session.error "Model ... is not available" and a result event with exitCode 1 before sending the prompt (0 premium requests). Nothing is written to stderr.

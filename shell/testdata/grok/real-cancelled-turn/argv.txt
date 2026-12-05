@@ -1,0 +1,1 @@
+grok -m grok-4.7 --no-memory --no-subagents --disable-web-search --max-turns 12 --output-format json --sandbox read-only --permission-mode dontAsk --reasoning-effort low -p <prompt>

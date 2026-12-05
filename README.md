@@ -1,0 +1,346 @@
+# modelcall
+
+Invoke a model through a provider CLI, a hosted or local model API (Anthropic, OpenAI, OpenRouter, any
+OpenAI-compatible server) or an Agent Client Protocol agent, and record what the executor reports about
+which model answered, judged against what you asked for — no more confidently than that report allows.
+
+```
+module github.com/Tim-Butterfield/modelcall
+```
+
+**Status: v0.** The API is unstable and may change in any minor release until v1.0.0. The module has
+no third-party dependencies (standard library only) and requires Go 1.25 or later.
+[aimesh](https://github.com/Tim-Butterfield/aimesh) is its first consumer.
+
+## Install
+
+```bash
+go get github.com/Tim-Butterfield/modelcall@latest
+```
+
+Reference documentation: [pkg.go.dev/github.com/Tim-Butterfield/modelcall](https://pkg.go.dev/github.com/Tim-Butterfield/modelcall).
+
+## Quick start
+
+A Claude Code call that must be served by one concrete model:
+
+```go
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/Tim-Butterfield/modelcall"
+	"github.com/Tim-Butterfield/modelcall/shell"
+)
+
+a := shell.New(shell.Recipes()["claude-code"], "", 5*time.Minute) // "" = find `claude` on PATH
+res, err := modelcall.Invoke(ctx, a, modelcall.Call{
+	Model:  "claude-opus-4-8", // MatchExact is the zero value
+	Prompt: "Summarize RFC 9110 in one sentence.",
+})
+switch {
+case errors.Is(err, modelcall.ErrMismatch):
+	// proving evidence shows another model answered; res is still fully populated
+case err != nil:
+	// refused before sending (modelcall.ExitCodeRefused), could not start, timed out
+	// (ExitCodeTimeout) or cancelled (ExitCodeCanceled)
+case res.ExitCode != 0:
+	// the CLI failed; res.Signal may say why (SignalLoginRequired, SignalQuotaExhausted, ...)
+default:
+	answer := res.Payload // the unwrapped answer; Stdout keeps the raw envelope
+	_ = answer
+	_ = res.Identity.Status() // verified, ambiguous, ...
+}
+```
+
+A local OpenAI-compatible server (Ollama, LM Studio, vLLM, llama.cpp) on a loopback address, no key:
+
+```go
+import "github.com/Tim-Butterfield/modelcall/httpapi"
+
+a := httpapi.New(httpapi.OpenAICompatible("local", "http://127.0.0.1:11434/v1"), 2*time.Minute)
+res, err := modelcall.Invoke(ctx, a, modelcall.Call{Model: "llama3.2", Prompt: "Say hello."})
+// res.Payload is the answer text; res.Identity.Status() is "reported" (see below)
+```
+
+Runnable versions of the first, using the scripted fake adapter so they run offline, are the `Example`
+functions in [`example_test.go`](example_test.go). The examples in
+[`httpapi/example_test.go`](httpapi/example_test.go) are compiled but not run by `go test`: running one
+contacts a real server (a local one on `127.0.0.1:11434`, Anthropic or OpenRouter).
+
+## Packages
+
+| Package | What it is |
+|---|---|
+| `modelcall` | The contract: `Call`, `Result`, `Identity`, `Adapter`, the judge `Finish`, the entry point `Invoke`, and the optional `Prober`, `DeepProber`, `Lister` and `ArgPreviewer` capabilities. |
+| `modelcall/shell` | Runs a provider CLI from a `Recipe`. Built-in recipes: `claude-code`, `codex-cli`, `gemini-cli`, `grok-cli`, `copilot-cli`, `cursor-cli`, `agy-cli`, `devin-cli`, `ollama`. |
+| `modelcall/httpapi` | Calls a hosted or local model API: `Anthropic()`, `OpenAI()` and `OpenRouter()` presets, and `OpenAICompatible(name, baseURL)` for any OpenAI chat-completions server. The only package that imports `net/http`, as a client. |
+| `modelcall/acpagent` | **Experimental.** Drives any agent that serves the Agent Client Protocol over stdio. |
+| `modelcall/modelcalltest` | A scripted fake `Adapter` and `CheckResult`, a conformance check for custom adapters. |
+
+## Identity
+
+**The requested model is not proof of the served model.** A CLI that is told `--model X` and echoes
+`X` back has told you nothing; an alias can resolve to a model you did not expect. modelcall cannot
+guarantee which model served a call: it reports what the executor's own output says against what was
+requested, and each status below is only as good as that report. Every call's
+`Result.Identity` records what was requested, what was actually sent (`Invoked`), what the evidence
+says served it (`Served`, with every `Candidates` claim), the evidence `Source`, and a `Status`:
+
+| Status | Meaning | Fails the call? |
+|---|---|---|
+| `verified` | Proving evidence: the sole or dominant producer satisfies the request. | no |
+| `observed` | Proving evidence, but nothing to judge it against (a selector without `Accept`, or no model requested). | no |
+| `ambiguous` | Proving evidence lists several producing models and the request can be neither confirmed nor ruled out. | no |
+| `mismatch` | Proving evidence: no producing model satisfies the request. | **yes** — `*MismatchError` |
+| `reported` | The executor or service named a model through a channel not shown to reflect substitution. | no |
+| `self_reported` | The model named itself. | no |
+| `accepted` | The executor accepted the selector and reported nothing else; no served model is recorded. | no |
+| `unknown` | No usable evidence. | no |
+
+**Exact or selector.** `MatchExact` (the zero value) says `Model` names one concrete model; it is
+compared with the served name after the adapter's lossless normalization (for example Claude Code's
+`[1m]` context suffix, or the `-build` name xAI reports for a base Grok id), trimmed and lower-cased.
+A normalization never merges two models that can be requested separately. An adapter may also declare
+a one-way naming rule for names its service reports for a request: OpenAI and Anthropic report an
+undated alias (`gpt-5.4-nano`, `claude-haiku-4-5`) as its dated snapshot (`gpt-5.4-nano-2026-03-17`,
+`claude-haiku-4-5-20251001`), and OpenRouter reports `anthropic/claude-haiku-5-5` as
+`anthropic/claude-haiku-5.5`. A request for the alias is satisfied by its snapshot; a request for a
+snapshot only by that snapshot. The served name is recorded either way. `MatchSelector` says `Model` is an alias, family,
+router or fallback selector the executor resolves. Whatever serves it is recorded, and nothing is
+enforced unless you supply `Accept`, a predicate you write:
+
+```go
+modelcall.Call{
+	Model:  "opus",
+	Match:  modelcall.MatchSelector,
+	Accept: func(served string) bool { return strings.Contains(served, "opus") },
+	Prompt: "...",
+}
+```
+
+The library holds no model catalog, so it cannot know which concrete models belong to a family; that
+knowledge lives in your `Accept`. `Accept` is valid only with `MatchSelector` (`Call.Validate` rejects
+it under `MatchExact`), must be pure and safe for concurrent use, and a panic inside it is recovered
+and reported as an error.
+
+**Multi-model reports.** Some evidence names several models for one call: Claude Code's usage envelope
+can list an auxiliary model beside the one that answered. Each claim is a `Candidate` weighted by its
+output tokens. A request is `verified` only when the unique heaviest producer satisfies it, a
+`mismatch` only when no producer satisfies it (a candidate with zero output tokens never counts when
+another candidate has some), and `ambiguous` otherwise.
+
+**Empty model.** An empty `Call.Model` asks for the executor's default: shell recipes then pass no
+model flag. `ollama` has no default and refuses an empty model before spawning; the HTTP adapter
+refuses one because the service would pick a model itself.
+
+**Mismatch is an error.** `Invoke` returns a `*MismatchError` (which wraps `ErrMismatch`) for a proven
+mismatch, with the `Result` fully populated — output, payload, usage and identity — so you can record
+what happened. Nothing weaker than proving evidence ever fails a call. An adapter that cannot offer the
+requested model at all may refuse before the prompt is sent with an error wrapping
+`ErrModelUnavailable`.
+
+**Effort is requested, never verified.** `Call.Effort` is passed to the executor in its own syntax;
+no built-in adapter can confirm the effort that was used. An adapter that has no way to pass it
+refuses a non-empty `Effort` before sending anything, rather than run without it:
+
+| Adapter | Effort |
+|---|---|
+| `claude-code` | `--effort <effort>` |
+| `codex-cli` | `-c model_reasoning_effort=<effort>` |
+| `grok-cli` | `--reasoning-effort <effort>`; only `low`, `medium`, `high` or `xhigh`, anything else refused |
+| `copilot-cli` | `--reasoning-effort <effort>`; only `none`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`, anything else refused |
+| `devin-cli` | rendered into the model slug (see below) |
+| `anthropic` | `{"output_config": {"effort": ...}}` |
+| `openai` | `reasoning_effort` |
+| `openrouter` | `{"reasoning": {"effort": ...}}` |
+| `OpenAICompatible` | refused unless you set the recipe's `EffortParam` |
+| `cursor-cli`, `agy-cli` | refused: the reasoning tier is part of the model name (`gpt-5.6-sol-high`, `Gemini 3.1 Pro (High)`) |
+| `gemini-cli`, `ollama`, ACP agents | refused: no effort setting |
+
+A non-zero exit is not an error: it is `Result.ExitCode` with a nil error, for you to classify.
+`Result.Signal` is an advisory, heuristic hint (`login_required`, `folder_trust`, `model_invalid`,
+`update_prompt`, `quota_exhausted`, `content_refused`, `timeout`); new values may appear. A timeout's error wraps
+`context.DeadlineExceeded` and a cancellation returns `context.Canceled`. A call that fails or is
+refused after validation still carries an `Identity` recording the request, with status `unknown`.
+
+**JSON.** Only `Identity` (with its `Candidate` claims), `Usage` and the enums (`Match`, `Evidence`,
+`Status`) have a stable JSON form. An `Identity` is encode-only: decoding into one returns
+`ErrIdentityDecode`, because only `Finish` may construct a judged identity; decode a stored record into
+your own struct. `Result`, `Call` and `ProbeResult` have no stable JSON form; encode the fields you need
+yourself.
+
+## What each built-in adapter can establish
+
+| Adapter | Evidence source | Evidence | Notes |
+|---|---|---|---|
+| `claude-code` (shell) | the `modelUsage` object in `--output-format json` | proving | Echo-tested: a request for an alias came back naming the model of another family that served it, so the field is not our argument echoed. It may list auxiliary models beside the answering one, which yields `ambiguous` when the weights cannot settle it. |
+| `grok-cli` (shell) | the `modelUsage` object in `--output-format json` | proving | Echo-tested: the CLI sends the requested id (`grok-4.7`) and the xAI API reports the model that served it (`grok-4.7-build`), so the field is not our argument echoed. The `-build` serving name is normalized to the base id it was requested as; a `-build` name cannot itself be requested, and a different model such as `grok-4.7-build-fast` keeps its name, so a substitution is a `mismatch`. The answer is `Payload` only when the turn ended normally: grok can exit 0 with a cancelled turn. |
+| `anthropic` (httpapi) | the response's `model` field | proving | Echo-tested: a request for the alias `claude-haiku-4-5` came back as `claude-haiku-4-5-20251001`. Current models have no dated ids and come back as requested. |
+| `openai` (httpapi) | the response's `model` field | proving | Echo-tested: a request for `gpt-5.4-nano` came back as `gpt-5.4-nano-2026-03-17`. A router alias such as `chat-latest` comes back under its own name, so it cannot reveal which model served the call. |
+| `openrouter` (httpapi) | the response's `model` field | proving | A router such as `openrouter/auto` comes back naming the model it routed to. An alias id comes back as the alias, as requested, so it cannot reveal which snapshot behind the alias served the call. The upstream `provider` is recorded, never compared. A version written with dashes matches OpenRouter's dotted spelling; a dated slug or a `:variant` suffix is a different name under `MatchExact`. |
+| `copilot-cli` (shell) | the `model` of each `assistant.message` event in `--output-format json` | reported | The model Copilot attributes the answer to, including the one auto routing chose for `--model auto`. Not echo-tested (the free plan offers one model), so it is not shown to reflect a substitution and never fails a call. The answer is `Payload` only when the run's `result` event reports exit code 0 with no `session.error`. Each call costs one premium request. |
+| `OpenAICompatible` (httpapi) | the response's `model` field | reported | Such servers echo the model they loaded; none has been shown to name the model that actually answered. |
+| ACP agents (acpagent) | the session's model selection | accepted / reported | With a model requested, the selection the agent confirms is recorded as `accepted` — it is our own choice echoed back. With none requested, the session's current model is `reported`. An unsolicited model change during the turn is `reported`. A requested model the agent does not offer is refused before the prompt with `ErrModelUnavailable`. A turn whose `stopReason` is not `end_turn` (cancelled, refused, cut off) returns ExitCode 1 and no `Payload`. Experimental. Do not use it for grok: see Authority boundaries. |
+| `ollama` (shell) | none beyond the tag we sent | accepted | `ollama run <tag>` runs the local tag it was given; the tag is never recorded as served. |
+| `agy-cli`, `devin-cli` (shell) | a JSON object in which the model names itself | self-report | Model-generated and never authoritative. Exists only when your prompt asks for it (see below). |
+| `codex-cli`, `gemini-cli`, `cursor-cli` (shell) | — | none | The CLI reports nothing that reflects the served model (Codex's banner echoes the requested name even for a model that does not exist). |
+
+**Self-report convention.** `agy-cli` and `devin-cli` read a self-report only when your prompt asks
+the model to answer with this wrapper around its result:
+
+```json
+{"modelIdentity": {"model": "<name>", "effort": "<level>", "source": "<how it knows>"}, "result": <answer>}
+```
+
+The recipe records `modelIdentity` as a self-report and returns the inner `result` as
+`Result.Payload`. A bare object whose only keys are `model`, `effort` and `source` is also read as a
+self-report; any other output, including an answer that merely has a `model` field, records none.
+
+**Devin model names.** A `devin-cli` model with no space and no effort is a CLI slug (`gpt-5.4-medium`,
+`composer-2`) and is passed verbatim. A display name such as `Claude Opus 4.8`, or any model with an
+effort, is rendered into a slug (`claude-opus-4-8-medium`); the display name must begin with a known
+brand.
+
+## Authority boundaries
+
+**modelcall does not sandbox or confine the process it starts.** A spawned CLI or ACP agent runs as
+your user, with your environment — including the credentials in it — and your filesystem access. What
+the library does and does not control:
+
+| | |
+|---|---|
+| **Enforced by modelcall** | A fresh private temporary `WorkDir` per call when you supply none, removed afterwards — never your current directory. Refusal before anything is sent: an invalid `Call`, a selector a recipe cannot render, a prompt beginning with `-` on a recipe that passes the prompt in argv, a missing binary or API key, an empty model on HTTP or `ollama`, a keyless HTTP recipe whose base URL is not loopback, an API key that would travel over plain `http://` to a non-loopback address, an effort the adapter has no way to pass (see the effort table above), an ACP model the agent does not offer or a base name that matches several offered variants. An HTTP redirect is followed only to the same host, and only where the request could have been sent directly; any other is refused. An API key reflected back in a response body, error or debug output is replaced with `[redacted]`. A per-call timeout and context cancellation: the CLI or ACP agent runs in its own process group on Unix, which is signalled on timeout or cancellation (SIGTERM), and is force-killed after a short grace period; descendants are reached only on a best-effort basis, and on Windows only the direct child is killed. Captured CLI output streams and HTTP response bodies are capped at 32 MiB each. The prompt on standard input for recipes whose CLI reads it (`claude-code`, `codex-cli`, `gemini-cli`, `grok-cli`, `copilot-cli`), so it is not exposed in argv. The identity judgement. OpenRouter attribution headers are sent only by a recipe that declares them, never to an `OpenAICompatible` endpoint. The ACP client advertises no filesystem or terminal capability and cancels every permission request the agent sends it — which protects only tools the agent asks about (see below). |
+| **Requested from the executor, not verified** | Read-only, plan and sandbox modes, tool allowlists and tool-deny flags, per recipe (for example `claude --permission-mode plan --disallowedTools ...`, `codex exec -s read-only`, `gemini --approval-mode plan`, `grok --tools read,grep,glob --permission-mode dontAsk`, `copilot --available-tools view,grep,glob`, `cursor-agent --mode plan`, an ACP `ask` or `plan` session mode); `agy-cli` and `devin-cli` have none. The model selection. The reasoning effort. |
+| **Depends on configuration outside modelcall** | The CLI's own configuration files, hooks, MCP servers and allow/deny lists; its authentication; network egress; any OS-level sandbox. |
+
+**Imported allow-rules.** Some CLIs pre-approve tools from configuration outside their own: grok
+(1.0.96) imports the permission allow-rules in Claude Code's `~/.claude/settings.json`. With an
+imported rule such as `Bash(mkdir:*)` or `Bash(find:*)`, grok ran the command without asking even
+under `--permission-mode dontAsk`. The `grok-cli` recipe therefore passes the built-in tool allowlist
+`--tools read,grep,glob`, which removes the shell, write and edit tools so no imported rule can fire;
+measured with and without it, only the allowlist kept the files intact. The ACP route has no such
+flag: through `acpagent`, `grok agent stdio` ran `mkdir` and `find … -delete` although the client
+cancelled every permission request, because grok never asked. An ACP agent that pre-approves tools is
+not read-only under modelcall; use the `grok-cli` shell recipe for grok.
+
+**Copilot CLI.** Without a tool allowlist, a headless Copilot CLI (1.0.120) refused file writes only
+because it could not ask for approval; `COPILOT_ALLOW_ALL` or a saved approval would let them run. The
+`copilot-cli` recipe passes `--available-tools view,grep,glob`, which removes every other tool, forces
+`COPILOT_ALLOW_ALL=false`, and removes the `COPILOT_PROVIDER_*`, `COPILOT_PROVIDERS_CONFIG` and
+`COPILOT_OFFLINE` variables, each of which would send the prompt to a provider other than GitHub's. A
+model you added with your own key in Copilot's settings is still sent to that provider when selected.
+
+If you need a guarantee that the executor cannot modify something, run the call in a directory you can
+afford to have modified, under an OS sandbox of your choosing.
+
+## HTTP
+
+`httpapi.OpenAICompatible(name, baseURL)` reaches any server that speaks the OpenAI chat-completions
+protocol. It has no key variable, so it is keyless — allowed only when `baseURL` is a loopback address
+(`127.0.0.1`, `::1`, `localhost`); set `KeyEnv` on the returned recipe for a server that needs a bearer
+key. Its probe lists `/models`, and its served-model evidence is `reported`. Its `EffortParam` is
+empty, so a call with an `Effort` is refused before sending; set `EffortParam` (for example
+`reasoning_effort`) on the returned recipe for a server known to take one.
+
+`httpapi.OpenRouter()` is a preset: the key in `OPENROUTER_API_KEY` (read on every call, never written
+to a result, error or debug output), a probe at `/key`, `response.model` as proving evidence, the
+effort sent as `{"reasoning": {"effort": ...}}`, and a request that OpenRouter route only to providers
+that do not collect prompts (`"provider": {"data_collection": "deny"}`), which rules out many free
+models.
+
+`httpapi.Anthropic()` speaks Anthropic's Messages API: the key in `ANTHROPIC_API_KEY` (sent as
+`x-api-key`), `anthropic-version` `2026-10-21`, `max_tokens` 16000, the effort sent as
+`{"output_config": {"effort": ...}}`, and the answer taken from the response's text blocks.
+`httpapi.OpenAI()` uses OpenAI's chat completions: the key in `OPENAI_API_KEY` and the effort sent as
+`reasoning_effort`. Both list models for their probe, and both take `response.model` as proving
+evidence.
+
+On every protocol, a response whose turn did not end normally (cut off at the output token limit,
+refused, filtered) is a failed call with exit code 1: its text stays in `Stdout` but is not the
+`Payload`, and a refusal sets `Signal` to `content_refused`.
+
+**Keys and transport.** Each preset names a standard variable (`ANTHROPIC_API_KEY`,
+`OPENAI_API_KEY`, `OPENROUTER_API_KEY`), and the key is read from it on every call. To read another
+variable, set `KeyEnv` on the recipe; to supply the key from anywhere else, such as a secret store,
+pass `httpapi.WithKeySource(func(name string) string)` or set `Adapter.Getenv`. Other tools read the
+standard variables too (Claude Code reads `ANTHROPIC_API_KEY`), so a separate variable can keep their
+billing apart. A key is sent only over `https`
+or to a loopback address. Requests use `http.DefaultClient` unless you pass `httpapi.WithHTTPClient`,
+so the `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` environment variables apply through its default
+transport.
+
+**Attribution.** OpenRouter lists applications by the attribution headers their traffic carries
+(`HTTP-Referer`, `X-OpenRouter-Title` and `X-Title`). The preset sends the library's own:
+Title `modelcall`, Referer `https://github.com/Tim-Butterfield/modelcall`. Every application that keeps
+that default is grouped under one shared entry on OpenRouter's public app pages, so set your own:
+
+```go
+a := httpapi.New(httpapi.OpenRouter(), 0,
+	httpapi.WithAttribution(httpapi.Attribution{Referer: "https://example.com/myapp", Title: "myapp"}))
+b := httpapi.New(httpapi.OpenRouter(), 0, httpapi.WithoutAttribution()) // send none
+```
+
+Attribution is sent only on chat-completions requests, never on probes or model listings. The
+`User-Agent` is separate: every request sends `modelcall` unless you pass `httpapi.WithUserAgent`.
+
+## Custom adapters
+
+Implement `modelcall.Adapter` (`Name`, `Available`, `Invoke`). In `Invoke`:
+
+1. Refuse an invalid call before sending anything: `if err := c.Validate(); err != nil { ... }`.
+2. Run the executor, honouring `ctx` cancellation and an empty `c.WorkDir` (do not run in the caller's
+   directory).
+3. End every completed call with `modelcall.Finish(c, res, obs)` and return its result and error,
+   where `obs` is the `Observation` of identity evidence you gathered. `Finish` is the only way to set a
+   judged `Identity`.
+
+Test it against a fake executor and pass each outcome to `modelcalltest.CheckResult`, which asserts
+the invariants every adapter keeps (a mismatch status exactly when the error is a `*MismatchError`; an
+accepted selector records no served model; under accepted or no evidence, the served model never
+equals the request, so an adapter cannot confirm a call with its own argument).
+
+**Never declare `EvidenceProving` for a source that has not passed an echo test.** Request a model
+the channel could contradict — an alias that resolves elsewhere, a router, or a model you know is
+substituted — and confirm the channel names the model that actually served the call rather than
+repeating your argument. Until a channel passes, declare `EvidenceReported` (or `EvidenceNone`), which
+records what it says without ever failing a call. A shell recipe that knows nothing beyond its own
+argument declares `EvidenceAccepted` or `EvidenceNone` and no parser.
+
+## Non-goals
+
+modelcall runs one call. It does not orchestrate several, retry, route or fall back between models,
+keep sessions or conversation state, sandbox the executor, template prompts, or provide a
+configuration system or model catalog. Those belong to the application.
+
+## Development
+
+```bash
+go vet ./...
+go test -race ./...
+```
+
+Tests are hermetic: they need no model CLI, network access or API key. Opt-in smoke tests re-check
+measured behaviour against the real executor when asked:
+
+- `MODELCALL_OLLAMA_MODEL=<tag>`: a local ollama call.
+- `MODELCALL_GROK_MODEL=<model>`: billed grok calls that re-check the `grok-cli` recipe (stdin prompt,
+  identity, read-only) after a grok update.
+- `MODELCALL_ANTHROPIC_MODEL`, `MODELCALL_OPENAI_MODEL`, `MODELCALL_OPENROUTER_MODEL` (with an optional
+  `MODELCALL_<NAME>_ALIAS` for the alias-to-snapshot check): billed calls to each hosted preset. The
+  keys are read from `MODELCALL_ANTHROPIC_API_KEY`, `MODELCALL_OPENAI_API_KEY` and
+  `OPENROUTER_API_KEY`, so the standard variables other tools read need not be set.
+
+CI runs `gofmt`, a
+`go mod tidy` check, `go vet`, `staticcheck` and `govulncheck` on Linux with the current stable Go,
+and builds and runs the race-enabled tests on Linux, macOS and Windows with both the minimum supported
+Go version (1.25) and the current stable one.
+
+## Security
+
+Report vulnerabilities privately; see [SECURITY.md](SECURITY.md).
+
+## License
+
+[MIT](LICENSE).

@@ -1,0 +1,1 @@
+REAL capture, grok 1.0.96, macOS, 2026-12-01, sanitized (session/request ids, cwd, thought and cost removed). Requested grok-4.7; the xAI API reported grok-4.7-build (the CLI sent grok-4.7, per its debug log). Prompt on stdin via bare -p.

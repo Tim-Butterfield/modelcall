@@ -1,0 +1,8 @@
+{"type":"session.start","data":{"version":1,"producer":"copilot-agent","copilotVersion":"1.0.120","selectedModel":"auto","contextTier":null,"remoteSteerable":false,"alreadyInUse":false,"providerRouting":{"capiEnabled":true,"defaultProvider":null,"registeredModel":null,"withdrawnModelIds":[]}}}
+{"type":"session.auto_mode_resolved","data":{"chosenModel":"mai-code-2-flash","selectionReason":"Copilot Fusion selected MAI Code 2 Flash because it was the best choice out of the models available in your plan.","categoryScores":{"reasoning":0.0456,"debugging":0.0021,"code_gen":0.0033,"tool_use":0.0028},"candidateModels":["mai-code-2-flash"],"routingMethod":"auto_v2","fallback":false,"availableModels":["mai-code-2-flash"],"endToEndLatencyMs":119.089,"hasImage":false}}
+{"type":"assistant.turn_start","data":{"turnId":"0","agentMode":"interactive"}}
+{"type":"model.call_start","data":{"turnId":"0","model":"mai-code-2-flash"}}
+{"type":"assistant.message","data":{"model":"mai-code-2-flash","providerId":"copilot","content":"PINEAPPLE-42","toolRequests":[],"turnId":"0","phase":"final_answer","outputTokens":9,"rte":true,"serverTools":{"provider":"openai-responses"}}}
+{"type":"model.call_final_result","data":{"model":"mai-code-2-flash","isByok":false,"result":"success"}}
+{"type":"assistant.turn_end","data":{"turnId":"0"}}
+{"type":"result","exitCode":0,"usage":{"premiumRequests":1,"totalApiDurationMs":2639,"sessionDurationMs":3528,"codeChanges":{"linesAdded":0,"linesRemoved":0,"filesModified":[]}}}

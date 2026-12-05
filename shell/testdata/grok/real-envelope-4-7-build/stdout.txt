@@ -1,0 +1,22 @@
+{
+  "text": "PINEAPPLE-42",
+  "stopReason": "end_turn",
+  "usage": {
+    "input_tokens": 9683,
+    "cache_read_input_tokens": 2048,
+    "cache_creation_input_tokens": 0,
+    "output_tokens": 393,
+    "reasoning_tokens": 388,
+    "total_tokens": 12124
+  },
+  "num_turns": 1,
+  "modelUsage": {
+    "grok-4.7-build": {
+      "inputTokens": 9683,
+      "outputTokens": 393,
+      "cacheReadInputTokens": 2048,
+      "cacheCreationInputTokens": 0,
+      "modelCalls": 1
+    }
+  }
+}
