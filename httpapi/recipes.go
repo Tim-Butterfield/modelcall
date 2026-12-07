@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"github.com/Tim-Butterfield/modelcall"
+	"github.com/Tim-Butterfield/modelcall/internal/naming"
 )
 
 // Recipes returns the built-in hosted-API recipes, freshly built on each call: "anthropic", "openai"
@@ -35,7 +36,7 @@ func Anthropic() Recipe {
 		Protocol: ProtocolAnthropicMessages,
 		Evidence: modelcall.EvidenceProving,
 		Source:   "anthropic response.model",
-		Resolves: datedSuffix(isCompactDate),
+		Resolves: naming.DatedSnapshot(naming.IsCompactDate),
 		Egress:   modelcall.Egress{Destination: "Anthropic"},
 		BaseURL:  "https://api.anthropic.com/v1", KeyEnv: "ANTHROPIC_API_KEY",
 		ProbePath:   "/models",
@@ -61,37 +62,12 @@ func OpenAI() Recipe {
 		Name: "openai", Title: "OpenAI",
 		Evidence: modelcall.EvidenceProving,
 		Source:   "openai response.model",
-		Resolves: datedSuffix(isDashedDate),
+		Resolves: naming.DatedSnapshot(naming.IsDashedDate),
 		Egress:   modelcall.Egress{Destination: "OpenAI"},
 		BaseURL:  "https://api.openai.com/v1", KeyEnv: "OPENAI_API_KEY",
 		ProbePath:   "/models",
 		EffortParam: "reasoning_effort",
 	}
-}
-
-// datedSuffix returns a Resolves rule: served is requested followed by "-" and a date isDate accepts.
-func datedSuffix(isDate func(string) bool) func(requested, served string) bool {
-	return func(requested, served string) bool {
-		rest, ok := strings.CutPrefix(strings.ToLower(served), strings.ToLower(requested)+"-")
-		return ok && isDate(rest)
-	}
-}
-
-// isCompactDate reports whether s is a YYYYMMDD date, Anthropic's snapshot suffix.
-func isCompactDate(s string) bool { return len(s) == 8 && allDigits(s) }
-
-// isDashedDate reports whether s is a YYYY-MM-DD date, OpenAI's snapshot suffix.
-func isDashedDate(s string) bool {
-	return len(s) == 10 && s[4] == '-' && s[7] == '-' && allDigits(s[:4]+s[5:7]+s[8:])
-}
-
-func allDigits(s string) bool {
-	for _, r := range s {
-		if r < '0' || r > '9' {
-			return false
-		}
-	}
-	return s != ""
 }
 
 // openRouterSpelling is OpenRouter's Resolves rule: OpenRouter accepts a version written with dashes

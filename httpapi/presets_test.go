@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Tim-Butterfield/modelcall"
+	"github.com/Tim-Butterfield/modelcall/internal/naming"
 )
 
 // presetAdapter points recipe r at a local server running h, with the test key in r's variable.
@@ -167,6 +168,39 @@ func TestOpenAI_AliasResolvesToSnapshot(t *testing.T) {
 	}
 }
 
+// TestPresets_DatedRequestIsExact pins, through each preset's own wiring, that a request for a dated
+// snapshot is satisfied only by that snapshot: not by a further-dated name, the undated alias or
+// another snapshot.
+func TestPresets_DatedRequestIsExact(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		preset  Recipe
+		body    func(model string) string
+		request string
+		served  []string // each must be a mismatch
+		exact   string
+	}{
+		{"anthropic", Anthropic(), func(m string) string { return messagesBody(m, "end_turn", text("OK")) }, "claude-haiku-4-5-20251001",
+			[]string{"claude-haiku-4-5-20251001-20260101", "claude-haiku-4-5", "claude-haiku-4-5-20260101"}, "claude-haiku-4-5-20251001"},
+		{"openai", OpenAI(), func(m string) string { return completionBody(m, "OK") }, "gpt-5.4-nano-2026-03-17",
+			[]string{"gpt-5.4-nano-2026-03-17-2026-04-01", "gpt-5.4-nano", "gpt-5.4-nano-2026-04-01"}, "gpt-5.4-nano-2026-03-17"},
+	} {
+		for _, served := range append(tc.served, tc.exact) {
+			a := presetAdapter(t, tc.preset, func(w http.ResponseWriter, r *http.Request) {
+				io.WriteString(w, tc.body(served))
+			})
+			res, err := a.Invoke(context.Background(), modelcall.Call{Model: tc.request, Prompt: "p"})
+			if served == tc.exact {
+				if err != nil || !res.Identity.Verified() {
+					t.Errorf("%s: exact snapshot %q: %v %s", tc.name, served, err, res.Identity.Status())
+				}
+			} else if !errors.Is(err, modelcall.ErrMismatch) {
+				t.Errorf("%s: %q served as %q: %v %s, want a mismatch", tc.name, tc.request, served, err, res.Identity.Status())
+			}
+		}
+	}
+}
+
 func TestOpenRouter_DottedSpelling(t *testing.T) {
 	a := presetAdapter(t, OpenRouter(), func(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, completionBody("anthropic/claude-haiku-5.5", "OK"))
@@ -199,7 +233,7 @@ func TestChatCompletions_StopReasons(t *testing.T) {
 }
 
 func TestResolveRules(t *testing.T) {
-	ant, oai := datedSuffix(isCompactDate), datedSuffix(isDashedDate)
+	ant, oai := naming.DatedSnapshot(naming.IsCompactDate), naming.DatedSnapshot(naming.IsDashedDate)
 	for _, tc := range []struct {
 		name string
 		rule func(string, string) bool
@@ -210,6 +244,7 @@ func TestResolveRules(t *testing.T) {
 		{"anthropic snapshot", ant, "claude-haiku-4-5", "claude-haiku-4-5-20251001", true},
 		{"anthropic wrong date shape", ant, "claude-haiku-4-5", "claude-haiku-4-5-2025-10-01", false},
 		{"anthropic other model", ant, "claude-haiku-4", "claude-haiku-4-5-20251001", false},
+		{"anthropic dated request is exact", ant, "claude-haiku-4-5-20251001", "claude-haiku-4-5-20251001-20260101", false},
 		{"openai snapshot", oai, "gpt-5.4-nano", "gpt-5.4-nano-2026-03-17", true},
 		{"openai not a date", oai, "gpt-5.4", "gpt-5.4-nano-2026-03", false},
 		{"openai case", oai, "GPT-5.4-nano", "gpt-5.4-nano-2026-03-17", true},

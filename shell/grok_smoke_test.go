@@ -20,7 +20,8 @@ import (
 // It re-checks what the grok-cli recipe relies on, measured against grok 1.0.96: a bare `-p` reads the
 // prompt from stdin, the usage envelope verifies an exact request through the -build alias, and the
 // read-only flags hold even when ~/.claude/settings.json allows shell commands such as mkdir or find.
-// Re-run it after a grok update.
+// Re-run it after a grok update. Last passed on grok 1.0.98, 1.0.104 and Grok Build 2.0.13 (unified
+// channel), 2026-12-05.
 func TestGrok_RealSmoke(t *testing.T) {
 	model := os.Getenv("MODELCALL_GROK_MODEL")
 	if model == "" {

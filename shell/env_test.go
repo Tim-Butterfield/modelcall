@@ -103,7 +103,7 @@ func TestCodexRecipe_HasNoCI(t *testing.T) {
 	if _, set := codexRecipe().Env["CI"]; set {
 		t.Fatal("codex-cli must not set CI=1: its behavior under CI mode is unverified")
 	}
-	wantCI := map[string]bool{"gemini-cli": true, "cursor-cli": true}
+	wantCI := map[string]bool{"gemini-cli": true}
 	for name, rec := range Recipes() {
 		_, set := rec.Env["CI"]
 		if set != wantCI[name] {
@@ -115,7 +115,7 @@ func TestCodexRecipe_HasNoCI(t *testing.T) {
 // TestCIRecipes_SpawnWithCI proves the shipped CI recipes really do spawn with CI=1 (the recipe
 // table and the spawn path agree), and that the hardened base still applies to them.
 func TestCIRecipes_SpawnWithCI(t *testing.T) {
-	for _, rec := range []Recipe{geminiRecipe(), cursorRecipe()} {
+	for _, rec := range []Recipe{geminiRecipe()} {
 		env := spawnedEnv(t, rec)
 		if env["CI"] != "1" {
 			t.Errorf("%s: spawned CI = %q, want 1", rec.Name, env["CI"])

@@ -95,8 +95,35 @@ func TestDevin_SelfReportWrapper(t *testing.T) {
 	}
 }
 
-// TestAgy_SelfReportWrapper pins agy's wrapper handling and that a non-matching self-report never fails
-// the call.
+// agyStream renders agy's stream-json output for a turn that ended with status and answered response:
+// an init event, the agent step, and the final result event.
+func agyStream(t *testing.T, status, response string) string {
+	t.Helper()
+	line := func(v any) string {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b) + "\n"
+	}
+	return line(map[string]any{"event": "init", "conversation_id": "c", "init": map[string]any{"cwd": "/tmp/x"}}) +
+		line(map[string]any{"event": "step_update", "step_update": map[string]any{"step_index": 1, "state": "DONE", "step_type": "agent_response", "text_delta": response}}) +
+		line(map[string]any{"event": "result", "result": map[string]any{"conversation_id": "c", "status": status, "response": response, "num_turns": 1}})
+}
+
+// fakeBinPrinting returns a fake binary that prints out verbatim, read from a file so no shell quoting
+// or echo escape processing touches it.
+func fakeBinPrinting(t *testing.T, out string) string {
+	t.Helper()
+	f := filepath.Join(t.TempDir(), "out")
+	if err := os.WriteFile(f, []byte(out), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return fakeBin(t, `cat > /dev/null; cat '`+f+`'`)
+}
+
+// TestAgy_SelfReportWrapper pins agy's wrapper handling, read from the stream-json result event, and
+// that a non-matching self-report never fails the call.
 func TestAgy_SelfReportWrapper(t *testing.T) {
 	rec := agyRecipe()
 	// A self-report is recorded, never compared, so a Normalize would be dead configuration.
@@ -104,7 +131,8 @@ func TestAgy_SelfReportWrapper(t *testing.T) {
 		t.Fatalf("agy recipe = %s / normalize %v", rec.Evidence, rec.Normalize != nil)
 	}
 	inner := `{"schemaVersion":1,"role":"verifier","phase":"semantic_verify","summary":"s","verdict":"approve","findings":[]}`
-	bin := fakeBin(t, `echo '{"modelIdentity":{"model":"Gemini 3.1 Pro","effort":"High","source":"self_report"},"result":`+inner+`}'`)
+	wrapped := `{"modelIdentity":{"model":"Gemini 3.1 Pro","effort":"High","source":"self_report"},"result":` + inner + `}`
+	bin := fakeBinPrinting(t, agyStream(t, "SUCCESS", "```json\n"+wrapped+"\n```\n"))
 	res, err := New(rec, bin, time.Minute).Invoke(context.Background(), modelcall.Call{Model: "Gemini 3.1 Pro (High)", Prompt: "p"})
 	if err != nil {
 		t.Fatalf("invoke: %v", err)
@@ -116,10 +144,243 @@ func TestAgy_SelfReportWrapper(t *testing.T) {
 		t.Errorf("agy identity = %s/%q", res.Identity.Status(), res.Identity.Served())
 	}
 	// A self-report naming a different model is recorded, never a failure.
-	bin2 := fakeBin(t, `echo '{"modelIdentity":{"model":"Gemini 3.5 Flash","effort":"Low"},"result":{}}'`)
+	bin2 := fakeBinPrinting(t, agyStream(t, "SUCCESS", `{"modelIdentity":{"model":"Gemini 3.5 Flash","effort":"Low"},"result":{}}`))
 	res2, err := New(rec, bin2, time.Minute).Invoke(context.Background(), modelcall.Call{Model: "Gemini 3.1 Pro (High)", Prompt: "p"})
 	if err != nil || res2.Identity.Status() != modelcall.StatusSelfReported {
 		t.Errorf("a different self-report must not fail: %v %s", err, res2.Identity.Status())
+	}
+	// An answer without a wrapper is the payload as is, so the caller never has to read the event
+	// stream.
+	bin3 := fakeBinPrinting(t, agyStream(t, "SUCCESS", "plain answer\n"))
+	res3, err := New(rec, bin3, time.Minute).Invoke(context.Background(), modelcall.Call{Model: "Gemini 3.1 Pro (High)", Prompt: "p"})
+	if err != nil || string(res3.Payload) != "plain answer\n" || res3.Identity.Status() != modelcall.StatusUnknown {
+		t.Errorf("plain answer: payload %q identity %s err %v", res3.Payload, res3.Identity.Status(), err)
+	}
+	// A turn that did not succeed has no answer and no self-report, even if its text carries one.
+	bin4 := fakeBinPrinting(t, agyStream(t, "ERROR", wrapped))
+	res4, err := New(rec, bin4, time.Minute).Invoke(context.Background(), modelcall.Call{Model: "Gemini 3.1 Pro (High)", Prompt: "p"})
+	if err != nil || res4.Payload != nil || res4.Identity.Status() != modelcall.StatusUnknown {
+		t.Errorf("failed turn: payload %q identity %s err %v", res4.Payload, res4.Identity.Status(), err)
+	}
+}
+
+// TestAgy_StreamInputFixture pins the stdin message and the result parsing against agy 1.5.23's real
+// stream-json output for a one-token answer (conversation ids and the tool list shortened).
+func TestAgy_StreamInputFixture(t *testing.T) {
+	prompt := "line one\nline \"two\" <b>&</b>\n"
+	got := agyStreamInput(prompt)
+	if n := strings.Count(string(got), "\n"); n != 1 || !strings.HasSuffix(string(got), "\n") {
+		t.Fatalf("the message must be exactly one NDJSON line, got %d newlines: %q", n, got)
+	}
+	var msg struct {
+		Event   string `json:"event"`
+		Message struct {
+			Content string `json:"content"`
+		} `json:"message"`
+	}
+	if err := json.Unmarshal(got, &msg); err != nil || msg.Event != "user" || msg.Message.Content != prompt {
+		t.Fatalf("message = %q (%v)", got, err)
+	}
+	captured := `{"event":"init","conversation_id":"51c4f9b3","init":{"cwd":"/var/folders/x/T/tmp.abc","tools":["view_file","grep_search"],"permission_mode":"request-review"}}
+{"event":"step_update","step_update":{"conversation_id":"51c4f9b3","step_index":0,"state":"DONE","step_type":"user_input"}}
+{"event":"step_update","step_update":{"conversation_id":"51c4f9b3","step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"STDIN-CHECK-695417766\n","duration_seconds":2.568546,"usage":{"input_tokens":2085,"output_tokens":54,"thinking_tokens":40,"cache_read_tokens":8139,"total_tokens":2139}}}
+{"event":"result","result":{"conversation_id":"51c4f9b3","status":"SUCCESS","response":"STDIN-CHECK-695417766\n","duration_seconds":2.587189,"num_turns":1,"usage":{"input_tokens":2085,"output_tokens":54,"thinking_tokens":40,"cache_read_tokens":8139,"total_tokens":2139}}}
+`
+	if p := parseAgyPayload([]byte(captured), nil, modelcall.Call{}); string(p) != "STDIN-CHECK-695417766\n" {
+		t.Errorf("payload = %q", p)
+	}
+	failed := `{"event":"result","result":{"conversation_id":"d49c9a52","status":"ERROR","response":"","error":"stream input \"user\" message is missing the \"message\" field","num_turns":0,"finished_reason":"error"}}`
+	if p := parseAgyPayload([]byte(failed), nil, modelcall.Call{}); p != nil {
+		t.Errorf("an ERROR result must have no payload, got %q", p)
+	}
+}
+
+// TestAgyResponse pins which stream-json outputs carry an answer: only a final result event with
+// status SUCCESS, whose response is kept as is, even when blank.
+func TestAgyResponse(t *testing.T) {
+	ok := `{"event":"result","result":{"status":"SUCCESS","response":"first"}}`
+	for _, tc := range []struct {
+		name   string
+		stream string
+		want   string
+		wantOK bool
+	}{
+		{"success", agyStream(t, "SUCCESS", "answer\n"), "answer\n", true},
+		{"whitespace answer", agyStream(t, "SUCCESS", " \n"), " \n", true},
+		{"empty answer", agyStream(t, "SUCCESS", ""), "", true},
+		{"error", agyStream(t, "ERROR", "x"), "", false},
+		{"no result", `{"event":"init"}` + "\n", "", false},
+		{"no response field", `{"event":"result","result":{"status":"SUCCESS"}}`, "", false},
+		{"later error wins", ok + "\n" + `{"event":"result","result":{"status":"ERROR","response":""}}`, "", false},
+		{"later success wins", `{"event":"result","result":{"status":"ERROR","response":""}}` + "\n" + ok, "first", true},
+		{"later malformed result", ok + "\n" + `{"event":"result","result":{"status":"SUCCESS","response":42}}`, "", false},
+		{"later truncated result", ok + "\n" + `{"event":"result","result":{"stat`, "", false},
+		{"non-result noise after", ok + "\n" + `{"event":"step_update"}` + "\nnot json\n", "first", true},
+	} {
+		got, gotOK := agyResponse([]byte(tc.stream))
+		if gotOK != tc.wantOK || string(got) != tc.want || (gotOK && got == nil) {
+			t.Errorf("%s: = %q, %v; want %q, %v", tc.name, got, gotOK, tc.want, tc.wantOK)
+		}
+	}
+}
+
+// TestWritePromptFile pins the prompt file's lifecycle on every platform: an absolute path holding the
+// prompt, private to this user on Unix, and gone with its directory after cleanup.
+func TestWritePromptFile(t *testing.T) {
+	path, cleanup, err := writePromptFile("secret prompt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !filepath.IsAbs(path) {
+		t.Errorf("path %q is not absolute", path)
+	}
+	if b, rerr := os.ReadFile(path); rerr != nil || string(b) != "secret prompt" {
+		t.Errorf("prompt file = %q (%v)", b, rerr)
+	}
+	if runtime.GOOS != "windows" {
+		for p, want := range map[string]os.FileMode{path: 0o600, filepath.Dir(path): 0o700} {
+			if fi, serr := os.Stat(p); serr != nil || fi.Mode().Perm() != want {
+				t.Errorf("%s mode = %v (%v), want %v", p, fi.Mode().Perm(), serr, want)
+			}
+		}
+	}
+	if cerr := cleanup(); cerr != nil {
+		t.Fatalf("cleanup: %v", cerr)
+	}
+	if _, serr := os.Stat(filepath.Dir(path)); !os.IsNotExist(serr) {
+		t.Errorf("the prompt directory outlived cleanup: %v", serr)
+	}
+}
+
+// TestPromptFile_RemovedOnEveryOutcome pins that devin-cli's prompt file is removed after a failed run
+// and a timeout too, and that a relative TMPDIR still yields a path the CLI, running in another
+// directory, can open.
+func TestPromptFile_RemovedOnEveryOutcome(t *testing.T) {
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel, err := filepath.Rel(wd, t.TempDir())
+	if err != nil {
+		t.Skipf("no relative path to the temp dir: %v", err)
+	}
+	for name, tc := range map[string]struct {
+		body    string
+		timeout time.Duration
+	}{
+		"success":  {`echo ok`, time.Minute},
+		"failure":  {`echo boom >&2; exit 3`, time.Minute},
+		"timeout":  {`sleep 30`, 500 * time.Millisecond},
+		"readable": {`[ -r "$pf" ] || exit 9; echo ok`, time.Minute},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pathOut := filepath.Join(t.TempDir(), "path")
+			t.Setenv("MODELCALL_FAKE_PATH", pathOut)
+			bin := fakeBin(t, `prev=; pf=; for a in "$@"; do if [ "$prev" = "--prompt-file" ]; then pf=$a; printf '%s' "$a" > "$MODELCALL_FAKE_PATH"; fi; prev=$a; done; `+tc.body)
+			work := t.TempDir()
+			// Set last, so only the adapter's prompt directory is created under the relative TMPDIR.
+			t.Setenv("TMPDIR", rel)
+			res, _ := New(devinRecipe(), bin, tc.timeout).Invoke(context.Background(),
+				modelcall.Call{Model: "Claude XYZ", Prompt: "p", WorkDir: work})
+			if name == "readable" && res.ExitCode != 0 {
+				t.Fatalf("the CLI could not open the prompt file from its own directory: exit %d stderr %s", res.ExitCode, res.Stderr)
+			}
+			p, rerr := os.ReadFile(pathOut)
+			if rerr != nil || !filepath.IsAbs(string(p)) {
+				t.Fatalf("prompt-file path %q (%v) is not absolute", p, rerr)
+			}
+			if _, serr := os.Stat(filepath.Dir(string(p))); !os.IsNotExist(serr) {
+				t.Errorf("the prompt directory outlived a %s: %v", name, serr)
+			}
+		})
+	}
+}
+
+// TestRecipes_PromptNeverInArgv pins that no built-in recipe puts the prompt in argv, where Linux
+// limits one argument to 128 KiB and other users can read it in the process list. A 300 KiB prompt
+// reaches every fake CLI intact.
+func TestRecipes_PromptNeverInArgv(t *testing.T) {
+	prompt := "BEGIN-" + strings.Repeat("x", 300<<10) + "-END"
+	for name, rec := range Recipes() {
+		t.Run(name, func(t *testing.T) {
+			if !(rec.PromptOnStdin || rec.promptFileFlag != "") || rec.promptReachesArgv() {
+				t.Fatalf("%s delivers the prompt in argv", name)
+			}
+			dir := t.TempDir()
+			argvOut, stdinOut, pfileOut := filepath.Join(dir, "argv"), filepath.Join(dir, "stdin"), filepath.Join(dir, "pfile")
+			t.Setenv("MODELCALL_FAKE_ARGV", argvOut)
+			t.Setenv("MODELCALL_FAKE_STDIN", stdinOut)
+			t.Setenv("MODELCALL_FAKE_PFILE", pfileOut)
+			bin := fakeBin(t, argvRecorder+promptFileCopier+`cat > "$MODELCALL_FAKE_STDIN"; echo ok`)
+			res, err := New(rec, bin, time.Minute).Invoke(context.Background(), modelcall.Call{Model: "Claude XYZ", Prompt: prompt})
+			if err != nil || res.ExitCode != 0 {
+				t.Fatalf("invoke: exit %d err %v stderr %s", res.ExitCode, err, res.Stderr)
+			}
+			for _, a := range readArgv(t, argvOut) {
+				if strings.Contains(a, "BEGIN-") {
+					t.Fatalf("the prompt reached argv")
+				}
+			}
+			stdin, serr := os.ReadFile(stdinOut)
+			if serr != nil {
+				t.Fatalf("read stdin: %v", serr)
+			}
+			var got string
+			switch {
+			case rec.promptFileFlag != "":
+				pfile, perr := os.ReadFile(pfileOut)
+				if perr != nil {
+					t.Fatalf("read prompt file: %v", perr)
+				}
+				got = string(pfile)
+			case rec.stdinBody != nil:
+				var msg struct {
+					Message struct {
+						Content string `json:"content"`
+					} `json:"message"`
+				}
+				if jerr := json.Unmarshal(stdin, &msg); jerr != nil {
+					t.Fatalf("decode stdin message: %v", jerr)
+				}
+				got = msg.Message.Content
+			default:
+				got = string(stdin)
+			}
+			if got != prompt {
+				t.Errorf("the prompt did not reach the CLI intact: got %d bytes, want %d", len(got), len(prompt))
+			}
+		})
+	}
+}
+
+// TestClaude_ResolvesDatedSnapshot pins that claude-code judges a dated snapshot in modelUsage as the
+// undated model requested, as the Anthropic API reports it, and nothing looser.
+func TestClaude_ResolvesDatedSnapshot(t *testing.T) {
+	envelope := func(model string) string {
+		return `{"type":"result","is_error":false,"result":"ok","modelUsage":{"` + model + `":{"outputTokens":12}}}`
+	}
+	for _, tc := range []struct {
+		requested, served string
+		want              modelcall.Status
+	}{
+		{"claude-haiku-4-5", "claude-haiku-4-5-20251001", modelcall.StatusVerified},
+		{"claude-haiku-4-5[1m]", "claude-haiku-4-5-20251001[1m]", modelcall.StatusVerified},
+		{"claude-haiku-4-5", "claude-haiku-4-5", modelcall.StatusVerified},
+		{"claude-haiku-4-5-20251001", "claude-haiku-4-5-20251001", modelcall.StatusVerified},
+		{"claude-haiku-4-5-20251001", "claude-haiku-4-5-20251001-20260101", modelcall.StatusMismatch},
+		{"claude-haiku-4-5", "claude-haiku-4-5-2025100", modelcall.StatusMismatch},
+		{"claude-haiku-4", "claude-haiku-4-5-20251001", modelcall.StatusMismatch},
+		{"claude-opus-4-8", "claude-sonnet-5-5", modelcall.StatusMismatch},
+	} {
+		bin := fakeBinPrinting(t, envelope(tc.served))
+		res, err := modelcall.Invoke(context.Background(), New(claudeRecipe(), bin, time.Minute),
+			modelcall.Call{Model: tc.requested, Prompt: "p"})
+		if got := res.Identity.Status(); got != tc.want {
+			t.Errorf("%q served as %q = %s (%v), want %s", tc.requested, tc.served, got, err, tc.want)
+		}
+		if (tc.want == modelcall.StatusMismatch) != errors.Is(err, modelcall.ErrMismatch) {
+			t.Errorf("%q served as %q: err %v", tc.requested, tc.served, err)
+		}
 	}
 }
 
@@ -140,23 +401,35 @@ func readArgv(t *testing.T, path string) []string {
 	return parts
 }
 
+// promptDelivery is how a recipe hands the prompt to its CLI. None of them uses argv.
+type promptDelivery int
+
+const (
+	viaStdin      promptDelivery = iota // the prompt as is on stdin
+	viaStdinJSON                        // agy's stream-json message on stdin
+	viaPromptFile                       // a private file named by the recipe's prompt-file flag
+)
+
 // recipeExpect declares, per recipe, the argv flags that must be present and how the prompt arrives.
 var recipeExpect = map[string]struct {
-	flags   []string
-	onStdin bool
+	flags    []string
+	delivery promptDelivery
 }{
-	"ollama":      {flags: []string{"run"}},
-	"codex-cli":   {flags: []string{"exec", "-s", "read-only", "--skip-git-repo-check", "-m"}, onStdin: true},
-	"claude-code": {flags: []string{"-p", "--permission-mode", "plan", "--disallowedTools", "--output-format", "json", "--model"}, onStdin: true},
+	"ollama":      {flags: []string{"run", "--nowordwrap"}},
+	"codex-cli":   {flags: []string{"exec", "-s", "read-only", "--skip-git-repo-check", "-m"}},
+	"claude-code": {flags: []string{"-p", "--permission-mode", "plan", "--disallowedTools", "--output-format", "json", "--model"}},
 	"grok-cli": {flags: []string{"-m", "--output-format", "json", "--tools", "read,grep,glob", "--permission-mode", "dontAsk",
-		"--disable-web-search", "--no-subagents", "--no-memory", "-p"}, onStdin: true},
+		"--disable-web-search", "--no-subagents", "--no-memory", "-p"}},
 	"copilot-cli": {flags: []string{"--model", "--output-format", "json", "--available-tools", "view,grep,glob",
-		"--disable-builtin-mcps", "--no-custom-instructions", "--no-ask-user", "--no-auto-update"}, onStdin: true},
-	"devin-cli":  {flags: []string{"--model", "-p"}},
-	"agy-cli":    {flags: []string{"--model", "-p"}},
-	"gemini-cli": {flags: []string{"--model", "--approval-mode", "plan"}, onStdin: true},
-	"cursor-cli": {flags: []string{"--print", "--mode", "plan", "--trust", "--output-format", "json", "--model"}},
+		"--disable-builtin-mcps", "--no-custom-instructions", "--no-ask-user", "--no-auto-update"}},
+	"devin-cli":  {flags: []string{"--model", "--respect-workspace-trust", "-p", "--prompt-file"}, delivery: viaPromptFile},
+	"agy-cli":    {flags: []string{"--model", "--input-format", "stream-json", "--output-format"}, delivery: viaStdinJSON},
+	"gemini-cli": {flags: []string{"--model", "--approval-mode", "plan"}},
 }
+
+// promptFileCopier is a fake-binary prelude that copies the file named after --prompt-file to
+// $MODELCALL_FAKE_PFILE, since the adapter removes it once the call returns.
+const promptFileCopier = `prev=; for a in "$@"; do if [ "$prev" = "--prompt-file" ]; then cp "$a" "$MODELCALL_FAKE_PFILE"; fi; prev=$a; done; `
 
 // TestShellAdapterMatrix_FakeBinary drives every shell recipe against a fake binary, checking argv
 // construction, prompt delivery, output capture and that no recipe records our own argument as served.
@@ -170,9 +443,11 @@ func TestShellAdapterMatrix_FakeBinary(t *testing.T) {
 			dir := t.TempDir()
 			argvOut := filepath.Join(dir, "argv")
 			stdinOut := filepath.Join(dir, "stdin")
+			pfileOut := filepath.Join(dir, "pfile")
 			t.Setenv("MODELCALL_FAKE_ARGV", argvOut)
 			t.Setenv("MODELCALL_FAKE_STDIN", stdinOut)
-			bin := fakeBin(t, argvRecorder+`cat > "$MODELCALL_FAKE_STDIN"; echo "diagnostic line" 1>&2; echo '{"schemaVersion":1,"ok":true}'`)
+			t.Setenv("MODELCALL_FAKE_PFILE", pfileOut)
+			bin := fakeBin(t, argvRecorder+promptFileCopier+`cat > "$MODELCALL_FAKE_STDIN"; echo "diagnostic line" 1>&2; echo '{"schemaVersion":1,"ok":true}'`)
 			model := "Claude XYZ" // a devin-renderable display name; the others pass it through
 			want := model
 			if name == "devin-cli" {
@@ -190,16 +465,43 @@ func TestShellAdapterMatrix_FakeBinary(t *testing.T) {
 			if !slices.Contains(argv, want) {
 				t.Errorf("model selector %q not passed in argv: %v", want, argv)
 			}
-			if exp.onStdin {
-				b, rerr := os.ReadFile(stdinOut)
-				if rerr != nil {
-					t.Fatalf("stdin was never written: %v", rerr)
+			for _, a := range argv {
+				if strings.Contains(a, call.Prompt) {
+					t.Errorf("the prompt reached argv: %v", argv)
 				}
-				if strings.TrimSpace(string(b)) != call.Prompt || slices.Contains(argv, call.Prompt) {
-					t.Errorf("prompt must arrive on stdin only: stdin %q argv %v", b, argv)
+			}
+			stdin, _ := os.ReadFile(stdinOut)
+			switch exp.delivery {
+			case viaStdin:
+				if string(stdin) != call.Prompt {
+					t.Errorf("prompt must arrive on stdin as is: %q", stdin)
 				}
-			} else if !slices.Contains(argv, call.Prompt) {
-				t.Errorf("prompt not delivered in argv: %v", argv)
+			case viaStdinJSON:
+				var msg struct {
+					Event   string `json:"event"`
+					Message struct {
+						Content string `json:"content"`
+					} `json:"message"`
+				}
+				if json.Unmarshal(stdin, &msg) != nil || msg.Event != "user" || msg.Message.Content != call.Prompt {
+					t.Errorf("prompt must arrive as one stream-json user message: %q", stdin)
+				}
+			case viaPromptFile:
+				b, rerr := os.ReadFile(pfileOut)
+				if rerr != nil || string(b) != call.Prompt {
+					t.Errorf("prompt file = %q (%v), want the prompt", b, rerr)
+				}
+				if len(stdin) != 0 {
+					t.Errorf("a prompt-file recipe sent stdin %q", stdin)
+				}
+				// The file is private to the call and gone once it returns.
+				i := slices.Index(argv, "--prompt-file")
+				if i < 0 || i+1 >= len(argv) {
+					t.Fatalf("no prompt-file path in argv: %v", argv)
+				}
+				if _, serr := os.Stat(argv[i+1]); !os.IsNotExist(serr) {
+					t.Errorf("prompt file %s outlived the call: %v", argv[i+1], serr)
+				}
 			}
 			for _, f := range exp.flags {
 				if !slices.Contains(argv, f) {
@@ -252,7 +554,7 @@ func TestShell_EffortArg(t *testing.T) {
 			t.Errorf("devin-cli must not add a separate effort flag: %v", a)
 		}
 	}
-	for _, name := range []string{"agy-cli", "ollama", "gemini-cli", "cursor-cli"} {
+	for _, name := range []string{"agy-cli", "ollama", "gemini-cli"} {
 		_ = os.Remove(argvOut)
 		res, err := New(recipes[name], bin, time.Minute).Invoke(context.Background(), modelcall.Call{Model: "m", Effort: "high", Prompt: "P"})
 		if err == nil || res.ExitCode != 2 {
@@ -686,7 +988,18 @@ func TestShell_Probe_ClassifiesTrust(t *testing.T) {
 
 func TestRecipes_CoverDocumentedAdapters(t *testing.T) {
 	r := Recipes()
-	for _, name := range []string{"ollama", "codex-cli", "claude-code", "grok-cli", "devin-cli", "agy-cli", "gemini-cli", "cursor-cli", "copilot-cli"} {
+	documented := []string{"ollama", "codex-cli", "claude-code", "grok-cli", "devin-cli", "agy-cli", "gemini-cli", "copilot-cli"}
+	if len(r) != len(documented) {
+		t.Errorf("Recipes() has %d recipes, the documented set has %d", len(r), len(documented))
+	}
+	// There is deliberately no Cursor recipe: Cursor's terminal agent is being replaced by grok.
+	if _, ok := r["cursor-cli"]; ok {
+		t.Error("cursor-cli must not be a built-in recipe")
+	}
+	if _, ok := EgressFor("cursor-cli"); ok {
+		t.Error("EgressFor must not know a cursor-cli adapter")
+	}
+	for _, name := range documented {
 		rec, ok := r[name]
 		if !ok || rec.Detect == "" || rec.BuildArgs == nil {
 			t.Errorf("recipe %q missing or incomplete", name)

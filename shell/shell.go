@@ -44,6 +44,10 @@ type Recipe struct {
 	// name under modelcall.MatchExact: syntax, or a documented equal-name alias (see
 	// modelcall.Observation). Nil means none.
 	Normalize func(string) string
+	// Resolves is passed to the judge as modelcall.Observation.Resolves: it says when the served name
+	// is the executor's own name for the requested one, such as the dated snapshot the Anthropic API
+	// reports for an undated alias. It applies under modelcall.MatchExact only. Nil means none.
+	Resolves func(requested, served string) bool
 	// Env holds this recipe's environment overrides, appended to the inherited environment at spawn
 	// time so they take precedence. Hints such as CI=1 are set per recipe because some CLIs change the
 	// output identity parsing reads under them. Nil when nothing extra is needed.
@@ -61,8 +65,20 @@ type Recipe struct {
 	BuildArgs func(c modelcall.Call, selector string) []string
 	// PromptOnStdin delivers the prompt on standard input instead of in argv. The OS bounds argv
 	// size (on Linux, typically 128 KiB per argument), so a large prompt fails at exec time with
-	// no output; standard input is bounded only by memory.
+	// no output, and an argv element is visible to other users in the process list; standard input
+	// is bounded only by memory. Every built-in recipe keeps the prompt out of argv.
 	PromptOnStdin bool
+	// stdinBody, when set with PromptOnStdin, encodes the prompt into what the CLI reads on stdin
+	// (agy-cli reads one stream-json message). Nil sends the prompt as is.
+	stdinBody func(prompt string) []byte
+	// promptFileFlag, when set, delivers the prompt in a private temporary file: the adapter writes
+	// the prompt there and appends the flag and the file's path to argv (devin-cli's --prompt-file).
+	// The file is removed when the call returns.
+	promptFileFlag string
+	// answerInPayloadOnly marks a CLI whose raw stdout is never itself an answer (agy-cli's event
+	// stream, grok-cli's JSON envelope, which is printed even for a cancelled or failed turn): the deep
+	// probe then counts only a parsed payload as an answer.
+	answerInPayloadOnly bool
 	// ParseIdentity extracts served-model claims from the output. Nil, or no candidates, records no
 	// served model: never the requested model, which would be our own argument echoed back.
 	ParseIdentity func(stdout, stderr []byte, c modelcall.Call) []modelcall.Candidate
@@ -218,9 +234,49 @@ func (a *Adapter) Probe(ctx context.Context) modelcall.ProbeResult {
 
 var _ modelcall.Prober = (*Adapter)(nil)
 
-// promptReachesArgv reports whether this recipe hands the prompt to the CLI as an argv element: the
-// inverse of PromptOnStdin under the BuildArgs contract.
-func (r Recipe) promptReachesArgv() bool { return !r.PromptOnStdin }
+// promptReachesArgv reports whether this recipe hands the prompt to the CLI as an argv element: it
+// does unless the prompt goes on stdin or in a prompt file, under the BuildArgs contract.
+func (r Recipe) promptReachesArgv() bool { return !r.PromptOnStdin && r.promptFileFlag == "" }
+
+// writePromptFile writes prompt to a file in a fresh temporary directory and returns its absolute path
+// and a cleanup that removes the directory. On Unix the directory is mode 0700 and the file 0600, so
+// only this user can read them. On Windows those modes do not set an access list: the files are as
+// private as the temporary directory they inherit from, which by default is the user's own %TEMP%.
+// The path is absolute because the CLI runs in another directory and resolves it from there.
+func writePromptFile(prompt string) (string, func() error, error) {
+	dir, err := os.MkdirTemp("", "modelcall-prompt-")
+	if err != nil {
+		return "", func() error { return nil }, err
+	}
+	if abs, aerr := filepath.Abs(dir); aerr == nil {
+		dir = abs
+	} else {
+		_ = os.RemoveAll(dir)
+		return "", func() error { return nil }, aerr
+	}
+	cleanup := func() error { return removeAllRetry(dir) }
+	path := filepath.Join(dir, "prompt.txt")
+	if err := os.WriteFile(path, []byte(prompt), 0o600); err != nil {
+		if cerr := cleanup(); cerr != nil {
+			err = errors.Join(err, cerr)
+		}
+		return "", func() error { return nil }, err
+	}
+	return path, cleanup, nil
+}
+
+// removeAllRetry removes dir, retrying briefly: on Windows a file still open in an exiting process
+// cannot be deleted at once.
+func removeAllRetry(dir string) error {
+	var err error
+	for i := range 5 {
+		if err = os.RemoveAll(dir); err == nil {
+			return nil
+		}
+		time.Sleep(time.Duration(50<<i) * time.Millisecond)
+	}
+	return err
+}
 
 // checkPromptNotOptionLike refuses, before anything is spawned, a prompt that an argv-passing CLI
 // would parse as an option. A prompt passed as a positional argument or option value reaches the
@@ -292,7 +348,7 @@ func (a *Adapter) Invoke(ctx context.Context, c modelcall.Call) (res modelcall.R
 		return unjudged(c, sel, modelcall.Result{ExitCode: modelcall.ExitCodeNotFound, Stderr: []byte(berr.Error())}), berr
 	}
 	// A caller's WorkDir is made absolute, so the directory the CLI runs in and any directory argument
-	// the recipe renders from it (claude's --add-dir, cursor's --workspace) name the same place.
+	// the recipe renders from it (such as claude's --add-dir) name the same place.
 	run := c
 	if run.WorkDir != "" {
 		abs, aerr := filepath.Abs(run.WorkDir)
@@ -315,12 +371,30 @@ func (a *Adapter) Invoke(ctx context.Context, c modelcall.Call) (res modelcall.R
 	defer cancel()
 
 	argv = a.Recipe.BuildArgs(run, sel)
+	if a.Recipe.promptFileFlag != "" {
+		path, cleanupPrompt, perr := writePromptFile(c.Prompt)
+		if perr != nil {
+			e := fmt.Errorf("%s: prompt file: %w", a.Recipe.Name, perr)
+			return unjudged(c, sel, modelcall.Result{ExitCode: 1, Stderr: []byte(e.Error())}), e
+		}
+		// A prompt file that cannot be removed is reported, since it holds the prompt.
+		defer func() {
+			if cerr := cleanupPrompt(); cerr != nil {
+				res.Stderr = append(res.Stderr, fmt.Sprintf("\n%s: could not remove the prompt file %s: %v\n", a.Recipe.Name, path, cerr)...)
+			}
+		}()
+		argv = append(argv, a.Recipe.promptFileFlag, path)
+	}
 	cmd := exec.CommandContext(ctx, bin, argv...)
 	cmd.Dir = dir // containment: never the process cwd
 	// Inherited environment, hardened hints, then this recipe's overrides, which win.
 	cmd.Env = proc.HardenedEnvWith(a.Recipe.Env, a.Recipe.UnsetEnv...)
 	if a.Recipe.PromptOnStdin {
-		cmd.Stdin = strings.NewReader(c.Prompt)
+		if a.Recipe.stdinBody != nil {
+			cmd.Stdin = bytes.NewReader(a.Recipe.stdinBody(c.Prompt))
+		} else {
+			cmd.Stdin = strings.NewReader(c.Prompt)
+		}
 	}
 	stdout := &cappedBuffer{max: maxCapture}
 	stderr := &cappedBuffer{max: maxCapture}
@@ -373,7 +447,7 @@ func (a *Adapter) Invoke(ctx context.Context, c modelcall.Call) (res modelcall.R
 	}
 	return modelcall.Finish(c, res, modelcall.Observation{
 		Invoked: sel, Candidates: cands, Evidence: evidence,
-		Source: a.Recipe.Source, Normalize: a.Recipe.Normalize,
+		Source: a.Recipe.Source, Normalize: a.Recipe.Normalize, Resolves: a.Recipe.Resolves,
 	})
 }
 

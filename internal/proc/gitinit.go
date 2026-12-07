@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -52,17 +53,33 @@ func GitInitIsolatedDir(ctx context.Context, dir string) {
 // CleanGitEnv returns a minimal environment with every git-control + user-config variable removed
 // (all GIT_*, HOME, XDG_CONFIG_HOME), keeping only the basics a subprocess needs so git cannot read
 // inherited config or be redirected by an inherited GIT_DIR / GIT_WORK_TREE / GIT_CONFIG_COUNT.
+// Windows variable names are case-insensitive (PATH is usually spelled Path there), so on Windows the
+// names are matched without regard to case; elsewhere they match exactly.
 func CleanGitEnv() []string {
-	keep := map[string]bool{
-		"PATH": true, "PATHEXT": true, // resolve the git binary (+ Windows extensions)
-		"SystemRoot": true, "SYSTEMROOT": true, "ComSpec": true, "COMSPEC": true, // Windows basics
-		"TEMP": true, "TMP": true, "TMPDIR": true, // temp dirs
-	}
+	return cleanGitEnv(os.Environ(), runtime.GOOS == "windows")
+}
+
+// cleanGitEnvKeep names the variables CleanGitEnv keeps.
+var cleanGitEnvKeep = []string{
+	"PATH", "PATHEXT", // resolve the git binary (+ Windows extensions)
+	"SystemRoot", "SYSTEMROOT", "ComSpec", "COMSPEC", // Windows basics
+	"TEMP", "TMP", "TMPDIR", // temp dirs
+}
+
+// cleanGitEnv filters environ to the kept variables, comparing names case-insensitively when fold is
+// set.
+func cleanGitEnv(environ []string, fold bool) []string {
 	var out []string
-	for _, kv := range os.Environ() {
+	for _, kv := range environ {
 		k, _, ok := strings.Cut(kv, "=")
-		if ok && keep[k] {
-			out = append(out, kv)
+		if !ok || k == "" {
+			continue
+		}
+		for _, keep := range cleanGitEnvKeep {
+			if k == keep || (fold && strings.EqualFold(k, keep)) {
+				out = append(out, kv)
+				break
+			}
 		}
 	}
 	return out

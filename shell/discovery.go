@@ -110,8 +110,11 @@ func (a *Adapter) PreviewArgs(model, effort string) []string {
 		args = a.Recipe.BuildArgs(c, sel)
 	}
 	out := append([]string{a.Recipe.Detect}, args...)
-	// Show the prompt's stdin redirection, so a PromptOnStdin recipe does not look like it takes no
-	// prompt.
+	// Show where the prompt goes, so a recipe that keeps it out of argv does not look like it takes no
+	// prompt: the prompt-file argument, or the stdin redirection.
+	if a.Recipe.promptFileFlag != "" {
+		out = append(out, a.Recipe.promptFileFlag, "<prompt-file>")
+	}
 	if a.Recipe.PromptOnStdin {
 		out = append(out, "<", "<prompt>")
 	}

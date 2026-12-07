@@ -14,7 +14,7 @@ import (
 
 // Recipes with no way to pass an effort refuse one before spawning; the others accept it.
 func TestEffortRefusedWhereUnsupported(t *testing.T) {
-	refuse := map[string]bool{"gemini-cli": true, "cursor-cli": true, "agy-cli": true, "ollama": true}
+	refuse := map[string]bool{"gemini-cli": true, "agy-cli": true, "ollama": true}
 	for name, r := range Recipes() {
 		c := modelcall.Call{Model: "m", Effort: "high", Prompt: "p"}
 		if r.Select == nil {

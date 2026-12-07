@@ -181,6 +181,54 @@ func TestProbeDeep_SilentSuccessIsNotReadiness(t *testing.T) {
 	}
 }
 
+// agy-cli prints an event stream even when its turn fails, so a stream without a successful result
+// is not readiness.
+func TestProbeDeep_AgyFailedTurnIsNotReadiness(t *testing.T) {
+	for name, out := range map[string]string{
+		"error result": agyStream(t, "ERROR", ""),
+		"init only":    `{"event":"init","conversation_id":"c"}` + "\n",
+		"truncated":    `{"event":"init","conversation_id":"c"}` + "\n" + `{"event":"result","result":{"status":"SUCC`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			res := New(agyRecipe(), fakeBinPrinting(t, out), time.Minute).ProbeDeep(context.Background(),
+				modelcall.DeepProbeSpec{Model: "Gemini 3.1 Pro (High)", Timeout: 30 * time.Second})
+			if res.OK || !strings.Contains(res.Detail, "NO answer") {
+				t.Fatalf("a stream without a successful answer must not be ready: %+v", res)
+			}
+		})
+	}
+	res := New(agyRecipe(), fakeBinPrinting(t, agyStream(t, "SUCCESS", deepProbeToken)), time.Minute).ProbeDeep(
+		context.Background(), modelcall.DeepProbeSpec{Model: "Gemini 3.1 Pro (High)", Timeout: 30 * time.Second})
+	if !res.OK {
+		t.Fatalf("a successful turn is ready: %+v", res)
+	}
+}
+
+// grok-cli prints a JSON envelope even when its turn was cancelled or failed, and can exit 0, so only
+// an envelope that parses to an answer is readiness.
+func TestProbeDeep_GrokFailedTurnIsNotReadiness(t *testing.T) {
+	usage := `"modelUsage":{"grok-4.7-build":{"inputTokens":1,"outputTokens":1}}`
+	for name, out := range map[string]string{
+		"cancelled": `{"type":"result","is_error":false,"stopReason":"cancelled","text":"","result":"",` + usage + `}`,
+		"is_error":  `{"type":"result","is_error":true,"stopReason":"end_turn","text":"partial",` + usage + `}`,
+		"error":     `{"type":"error","message":"boom","text":"partial"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			res := New(grokRecipe(), fakeBinPrinting(t, out), time.Minute).ProbeDeep(context.Background(),
+				modelcall.DeepProbeSpec{Model: "grok-4.7", Timeout: 30 * time.Second})
+			if res.OK || !strings.Contains(res.Detail, "NO answer") {
+				t.Fatalf("an envelope without an answer must not be ready: %+v", res)
+			}
+		})
+	}
+	ok := `{"type":"result","is_error":false,"stopReason":"end_turn","text":"` + deepProbeToken + `",` + usage + `}`
+	res := New(grokRecipe(), fakeBinPrinting(t, ok), time.Minute).ProbeDeep(context.Background(),
+		modelcall.DeepProbeSpec{Model: "grok-4.7", Timeout: 30 * time.Second})
+	if !res.OK {
+		t.Fatalf("a completed turn is ready: %+v", res)
+	}
+}
+
 // A login blocker is classified separately and gets its own fix — the fix a human performs, never one
 // this process performs for them.
 func TestProbeDeep_LoginRequiredIsItsOwnClassification(t *testing.T) {

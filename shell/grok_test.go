@@ -105,6 +105,72 @@ func TestGrok_ErrorSignals(t *testing.T) {
 	}
 }
 
+// The payload parser follows grok's documented json object: `text`, or `result` when `text` is
+// absent; only an end_turn stop that is not an error yields an answer.
+func TestGrok_PayloadShapes(t *testing.T) {
+	const usage = `"modelUsage":{"grok-4.7-build":{"outputTokens":3}}`
+	for _, tc := range []struct {
+		name, stdout, want string
+	}{
+		{"text", `{"text":"A","result":"B","stopReason":"end_turn",` + usage + `}`, "A"},
+		{"result only (a version without text)", `{"result":"B","type":"result","is_error":false,"stopReason":"end_turn",` + usage + `}`, "B"},
+		{"empty text does not fall back", `{"text":"","result":"B","stopReason":"end_turn",` + usage + `}`, ""},
+		{"is_error", `{"text":"A","is_error":true,"stopReason":"end_turn",` + usage + `}`, ""},
+		{"error object", `{"type":"error","text":"partial","stopReason":"end_turn",` + usage + `}`, ""},
+		{"unknown stop reason", `{"text":"A","stopReason":"hook_stopped",` + usage + `}`, ""},
+		{"max tokens", `{"text":"A","stopReason":"max_tokens",` + usage + `}`, ""},
+		{"no stop reason", `{"text":"A",` + usage + `}`, ""},
+		{"no modelUsage", `{"text":"A","stopReason":"end_turn"}`, ""},
+		{"not json", `A`, ""},
+	} {
+		got := parseGrokPayload([]byte(tc.stdout), nil, modelcall.Call{})
+		if string(got) != tc.want || (tc.want == "" && got != nil) {
+			t.Errorf("%s: payload = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+// The spawned environment forces memory off and turns off what would widen a call or change the
+// install: Claude Code's and Cursor's MCP servers and hooks, the auto-updater and remote experiments.
+// The recipe's values win over the caller's environment.
+func TestGrok_Env(t *testing.T) {
+	t.Setenv("GROK_MEMORY", "1")
+	t.Setenv("GROK_CLAUDE_MCPS_ENABLED", "true")
+	t.Setenv("GROK_CLAUDE_HOOKS_ENABLED", "true")
+	t.Setenv("GROK_CURSOR_MCPS_ENABLED", "true")
+	t.Setenv("GROK_CURSOR_HOOKS_ENABLED", "true")
+	t.Setenv("GROK_DISABLE_AUTOUPDATER", "0")
+	t.Setenv("GROK_DISABLE_EXPERIMENTS", "0")
+	// A CI runner sets CI, and the child inherits it; clear it so the check below sees only the recipe.
+	t.Setenv("CI", "")
+	os.Unsetenv("CI")
+	env := spawnedEnv(t, grokRecipe())
+	for k, want := range map[string]string{
+		"GROK_MEMORY":               "0",
+		"GROK_CLAUDE_MCPS_ENABLED":  "false",
+		"GROK_CLAUDE_HOOKS_ENABLED": "false",
+		"GROK_CURSOR_MCPS_ENABLED":  "false",
+		"GROK_CURSOR_HOOKS_ENABLED": "false",
+		"GROK_DISABLE_AUTOUPDATER":  "1",
+		"GROK_DISABLE_EXPERIMENTS":  "1",
+	} {
+		if env[k] != want {
+			t.Errorf("%s = %q, want %q", k, env[k], want)
+		}
+	}
+	if _, set := env["CI"]; set {
+		t.Error("grok-cli must not set CI (see Recipes)")
+	}
+}
+
+// The egress record says a third-party or config-overridden model id leaves xAI.
+func TestGrok_EgressNote(t *testing.T) {
+	e, ok := EgressFor("grok-cli")
+	if !ok || e.Destination != "xAI" || e.Local || !strings.Contains(e.Note, "third-party") || !strings.Contains(e.Note, "config.toml") {
+		t.Errorf("egress = %+v ok=%v", e, ok)
+	}
+}
+
 // grokCanon removes exactly one trailing -build and nothing else.
 func TestGrok_Canon(t *testing.T) {
 	for in, want := range map[string]string{

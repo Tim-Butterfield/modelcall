@@ -2,8 +2,8 @@
 // surface is still settling, and its API may change.
 //
 // It is a model adapter that drives any ACP-capable agent as a client over stdio. Each instance names
-// the CLI and the arguments that start its ACP server (for example `cursor-agent acp`, `copilot --acp
-// --stdio` or `gemini --acp`), so one code path serves every ACP agent.
+// the CLI and the arguments that start its ACP server (for example `copilot --acp --stdio` or
+// `gemini --acp`), so one code path serves every ACP agent.
 //
 // Per call it spawns the agent in the call's WorkDir (a fresh private temporary directory when the
 // caller supplied none), sends `initialize` (refusing an agent that does not agree to ACP protocol
@@ -61,8 +61,8 @@ import (
 
 // Recipe describes how to launch and drive one ACP-capable CLI as a client.
 type Recipe struct {
-	Name    string   // adapter name, e.g. "cursor-acp"
-	Detect  string   // binary name for PATH lookup, e.g. "agent"
+	Name    string   // adapter name, e.g. "gemini-acp"
+	Detect  string   // binary name for PATH lookup, e.g. "gemini"
 	ACPArgs []string // args that start the CLI's ACP server over stdio, e.g. {"acp"} / {"--acp"} / {"--acp","--stdio"}
 }
 

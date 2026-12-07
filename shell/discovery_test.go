@@ -194,13 +194,11 @@ func TestPreviewArgs_MatchesRecipes(t *testing.T) {
 			[]string{"grok", "-m", "grok-4.7", "--reasoning-effort", "high", "--output-format", "json", "--tools", "read,grep,glob",
 				"--permission-mode", "dontAsk", "--disable-web-search", "--no-subagents", "--no-memory", "-p", "<", "<prompt>"}},
 		{"devin-cli", "claude-opus-4-8-medium", "",
-			[]string{"devin", "--model", "claude-opus-4-8-medium", "--respect-workspace-trust", "false", "-p", "<prompt>"}},
+			[]string{"devin", "--model", "claude-opus-4-8-medium", "--respect-workspace-trust", "false", "-p", "--prompt-file", "<prompt-file>"}},
 		{"agy-cli", "Gemini 3.1 Pro (High)", "",
-			[]string{"agy", "--model", "Gemini 3.1 Pro (High)", "-p", "<prompt>"}},
+			[]string{"agy", "--model", "Gemini 3.1 Pro (High)", "--input-format", "stream-json", "--output-format", "stream-json", "<", "<prompt>"}},
 		{"ollama", "qwen2.5-coder:14b", "",
-			[]string{"ollama", "run", "--nowordwrap", "qwen2.5-coder:14b", "<prompt>"}},
-		{"cursor-cli", "composer-2.5", "",
-			[]string{"cursor-agent", "--print", "--mode", "plan", "--trust", "--output-format", "json", "--model", "composer-2.5", "<prompt>"}},
+			[]string{"ollama", "run", "--nowordwrap", "qwen2.5-coder:14b", "<", "<prompt>"}},
 	}
 	for _, c := range cases {
 		a := New(Recipes()[c.recipe], "", time.Minute)

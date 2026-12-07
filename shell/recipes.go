@@ -1,6 +1,7 @@
 package shell
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,14 +13,20 @@ import (
 	"strings"
 
 	"github.com/Tim-Butterfield/modelcall"
+	"github.com/Tim-Butterfield/modelcall/internal/naming"
 )
 
 // Recipes returns the built-in per-CLI recipes, freshly built on each call. A recipe whose CLI reports
 // nothing about the serving model declares modelcall.EvidenceNone and has no parser, so its calls are
 // recorded as unknown rather than confirmed by our own argument.
 //
-// CI=1 is set only for recipes that read no identity from the CLI's output (gemini-cli and
-// cursor-cli), so CI mode cannot remove a recorded identity signal. It is not set for claude-code,
+// There is no Cursor recipe. Cursor's terminal agent is being replaced by the Grok Build TUI (grok),
+// whose installer can also claim the `agent` and `cursor-agent` names; use grok-cli, which reports the
+// served model.
+//
+// CI=1 is set only for gemini-cli, which reads no identity from the CLI's output (so CI mode cannot
+// remove a recorded identity signal) and was checked under CI=1. It is not set for codex-cli, which
+// also reads no identity but whose behavior under CI mode is unverified; for claude-code,
 // whose usage envelope is untested under CI; for grok-cli, whose usage envelope is parsed from stdout
 // and which showed no difference under CI=1; for copilot-cli, whose event stream is parsed from stdout
 // and which disables auto-update explicitly instead; for agy-cli and devin-cli, whose self-report is
@@ -28,10 +35,15 @@ import (
 // An empty Call.Model passes no model flag, so the CLI uses its own default; ollama, which has no
 // default, refuses an empty Model before spawning.
 //
+// No built-in recipe puts the prompt in argv, where the OS limits its size and other users can read it
+// in the process list. Every CLI but devin-cli reads it from stdin (agy-cli as one stream-json
+// message); devin-cli, whose print mode does not read stdin, reads it from a private temporary file
+// passed as --prompt-file.
+//
 // Call.Effort is passed by codex-cli (`-c model_reasoning_effort=`), claude-code (`--effort`),
 // grok-cli and copilot-cli (`--reasoning-effort`, one of the levels each CLI accepts) and devin-cli (rendered into the
-// model slug). The other recipes have no effort setting — cursor-cli and agy-cli bind the reasoning
-// tier into the model name, gemini-cli and ollama take none — so they refuse a non-empty Effort
+// model slug). The other recipes have no effort setting — agy-cli binds the reasoning tier into the
+// model name, gemini-cli and ollama take none — so they refuse a non-empty Effort
 // before spawning rather than run without it.
 //
 // The agy-cli and devin-cli self-reports exist only when the caller's prompt asks the model to answer
@@ -52,7 +64,6 @@ func Recipes() map[string]Recipe {
 		"devin-cli":   devinRecipe(),
 		"agy-cli":     agyRecipe(),
 		"gemini-cli":  geminiRecipe(),
-		"cursor-cli":  cursorRecipe(),
 	}
 }
 
@@ -123,10 +134,12 @@ func ollamaRecipe() Recipe {
 			return noEffort("ollama has no effort setting")(c)
 		},
 		// --nowordwrap is required: without it `ollama run` emits cursor-control escapes into
-		// piped stdout, corrupting the answer text (verified against ollama 0.31.1).
-		BuildArgs: func(c modelcall.Call, sel string) []string {
-			return []string{"run", "--nowordwrap", sel, c.Prompt}
+		// piped stdout, corrupting the answer text (verified against ollama 0.31.1). With no prompt
+		// argument, `ollama run` reads the whole piped stdin as the prompt (verified against 0.40.16).
+		BuildArgs: func(_ modelcall.Call, sel string) []string {
+			return []string{"run", "--nowordwrap", sel}
 		},
+		PromptOnStdin: true,
 		// Locally installed model tags via the local runtime (no network, no tokens).
 		Discovery: &Discovery{Args: []string{"list"}, Kind: "local", Parse: parseOllamaList},
 	}
@@ -168,6 +181,7 @@ func claudeRecipe() Recipe {
 		Evidence:  modelcall.EvidenceProving,
 		Source:    "claude-code modelUsage",
 		Normalize: stripContextSuffix,
+		Resolves:  claudeResolves,
 		BuildArgs: func(c modelcall.Call, sel string) []string {
 			// `-p` with no prompt argument: claude reads the piped prompt from stdin.
 			args := []string{"-p", "--permission-mode", "plan",
@@ -198,11 +212,13 @@ var grokEfforts = []string{"low", "medium", "high", "xhigh"}
 
 // grokRecipe drives xAI's Grok CLI in single-turn headless mode.
 //
-// Read-only posture, measured against grok 1.0.96. grok imports permission allow-rules from Claude
+// Read-only posture, measured against grok 1.0.96; Grok Build 2.0.13 accepts the same flags and returns
+// the same json envelope, and the live smoke test passes on it. grok imports permission allow-rules from Claude
 // Code's ~/.claude/settings.json, and under --permission-mode dontAsk alone an imported rule such as
 // Bash(mkdir:*) or Bash(find:*) executed. The built-in tool allowlist `--tools read,grep,glob` is
 // therefore load-bearing: with no shell, write or edit tool present, no imported rule can fire. dontAsk
-// refuses anything else, such as MCP tools, because a headless run cannot ask. `--sandbox read-only`
+// refuses anything else that no rule pre-approves, such as MCP tools, because a headless run cannot
+// ask; grokEnv also stops grok loading MCP servers from Claude Code's and Cursor's configuration. `--sandbox read-only`
 // is not used: with tool approval it let grok overwrite a file and run `touch`. `--permission-mode plan`
 // is not used: grok answers with a plan instead of the requested output.
 //
@@ -213,14 +229,20 @@ var grokEfforts = []string{"low", "medium", "high", "xhigh"}
 //
 // Headless grok refuses `--add-dir` ("a session works only in its cwd"); the call's WorkDir is already
 // the process's working directory, so nothing is lost. A bare `-p` reads the prompt from stdin.
+//
+// Flags carry what the read-only posture depends on, because grok refuses an unknown flag and the
+// call then fails rather than running with less protection. grokEnv adds defense in depth through
+// environment variables, which a grok version that does not know them ignores.
 func grokRecipe() Recipe {
 	return Recipe{
 		Name: "grok-cli", Detect: "grok",
-		Egress:    modelcall.Egress{Destination: "xAI"},
+		Egress: modelcall.Egress{Destination: "xAI",
+			Note: "a third-party model id (Anthropic, Google, OpenAI) is routed onward to that provider, and a [model.*] entry in grok's config.toml can send any id to the endpoint it names"},
 		Evidence:  modelcall.EvidenceProving,
 		Source:    "grok-cli modelUsage",
 		Normalize: grokCanon,
 		Select:    grokSelect,
+		Env:       grokEnv(),
 		BuildArgs: func(c modelcall.Call, sel string) []string {
 			args := withModelFlag(nil, "-m", sel)
 			if c.Effort != "" {
@@ -233,11 +255,37 @@ func grokRecipe() Recipe {
 			return append(args, "-p")
 		},
 		PromptOnStdin: true,
-		ParseIdentity: parseModelUsage,
-		ParsePayload:  parseGrokPayload,
+		// grok prints its JSON envelope, and can exit 0, for a cancelled or failed turn too, so the
+		// deep probe counts only an answer parseGrokPayload accepts.
+		answerInPayloadOnly: true,
+		ParseIdentity:       parseModelUsage,
+		ParsePayload:        parseGrokPayload,
 		// `grok models` prints the ids `-m` accepts. It reports the login and may consult xAI for the
 		// catalog, so it is best effort rather than an offline listing.
 		Discovery: &Discovery{Args: []string{"models"}, Kind: "best_effort", Parse: parseGrokModels},
+	}
+}
+
+// grokEnv returns grok-cli's environment overrides (names from grok's configuration reference):
+//
+//   - GROK_MEMORY=0 forces cross-session memory off for the process, as --no-memory does, so a renamed
+//     flag cannot bring memory back. Only an enterprise requirements.toml outranks it.
+//   - GROK_CLAUDE_MCPS_ENABLED, GROK_CLAUDE_HOOKS_ENABLED, GROK_CURSOR_MCPS_ENABLED and
+//     GROK_CURSOR_HOOKS_ENABLED (false) stop grok loading MCP servers and hooks from Claude Code's and
+//     Cursor's configuration. MCP tools are not removed by --tools, and an allow rule imported from
+//     ~/.claude/settings.json would pre-approve one even under dontAsk; imported hooks would run the
+//     user's own commands inside every call.
+//   - GROK_DISABLE_AUTOUPDATER=1 keeps a call from updating the installed CLI, and
+//     GROK_DISABLE_EXPERIMENTS=1 keeps remote experiments from changing its settings or channel.
+func grokEnv() map[string]string {
+	return map[string]string{
+		"GROK_MEMORY":               "0",
+		"GROK_CLAUDE_MCPS_ENABLED":  "false",
+		"GROK_CLAUDE_HOOKS_ENABLED": "false",
+		"GROK_CURSOR_MCPS_ENABLED":  "false",
+		"GROK_CURSOR_HOOKS_ENABLED": "false",
+		"GROK_DISABLE_AUTOUPDATER":  "1",
+		"GROK_DISABLE_EXPERIMENTS":  "1",
 	}
 }
 
@@ -263,20 +311,33 @@ func grokCanon(s string) string {
 	return s
 }
 
-// parseGrokPayload returns the answer from a grok `--output-format json` envelope's `text` field. It
-// returns nil unless the turn ended normally (`stopReason` "end_turn"): grok can exit 0 with
-// `stopReason` "cancelled" and a partial `text`, for example after a tool was refused. A nil payload
-// makes the caller fall back to raw stdout.
+// parseGrokPayload returns the answer from a grok `--output-format json` envelope: its `text` field,
+// or `result` (documented as the same text, kept for print-mode scripts) when `text` is absent. It
+// returns nil unless the turn ended normally: `stopReason` must be "end_turn" (grok documents that an
+// unrecognized stop reason is not a success, and can exit 0 with "cancelled" and a partial `text`),
+// the object must not be an error (`type` "error" or `is_error` true), and `modelUsage` must be
+// present. A nil payload makes the caller fall back to raw stdout.
 func parseGrokPayload(stdout, _ []byte, _ modelcall.Call) []byte {
 	var env struct {
-		Text       string                     `json:"text"`
+		Type       string                     `json:"type"`
+		IsError    bool                       `json:"is_error"`
+		Text       *string                    `json:"text"`
+		Result     *string                    `json:"result"`
 		StopReason string                     `json:"stopReason"`
 		ModelUsage map[string]json.RawMessage `json:"modelUsage"`
 	}
-	if json.Unmarshal(stdout, &env) != nil || len(env.ModelUsage) == 0 || env.StopReason != "end_turn" || env.Text == "" {
+	if json.Unmarshal(stdout, &env) != nil || len(env.ModelUsage) == 0 || env.StopReason != "end_turn" ||
+		env.IsError || env.Type == "error" {
 		return nil
 	}
-	return []byte(env.Text)
+	answer := env.Text
+	if answer == nil {
+		answer = env.Result
+	}
+	if answer == nil || *answer == "" {
+		return nil
+	}
+	return []byte(*answer)
 }
 
 // copilotEfforts are the levels `copilot --reasoning-effort` accepts (Copilot CLI 1.0.120 rejects any
@@ -428,6 +489,18 @@ func stripContextSuffix(s string) string {
 	return s
 }
 
+// claudeDated is the Anthropic snapshot rule: served is requested followed by "-YYYYMMDD".
+var claudeDated = naming.DatedSnapshot(naming.IsCompactDate)
+
+// claudeResolves is claude-code's Resolves rule. The `modelUsage` keys name the model the Anthropic
+// API reported, which for an undated alias is its dated snapshot: a real envelope keyed its helper
+// model as "claude-haiku-4-5-20251001". A request for the undated name is therefore satisfied by that
+// snapshot, with any context-window suffix such as "[1m]" removed from both names first; a request for
+// a snapshot is satisfied only by that snapshot.
+func claudeResolves(requested, served string) bool {
+	return claudeDated(stripContextSuffix(requested), stripContextSuffix(served))
+}
+
 // parseClaudePayload unwraps the model's response from a claude-code envelope's `result` field. It
 // returns nil for output that is not such an envelope, and for an envelope that reports an error
 // (`is_error`), whose `result` is an error message rather than an answer.
@@ -481,11 +554,14 @@ func devinRecipe() Recipe {
 		// The CLI offers no confirmed read-only mode, so none is requested. Print mode cannot answer the
 		// CLI's workspace-trust prompt, and calls run in fresh directories that are never trusted, so
 		// the check is skipped for this invocation only.
-		BuildArgs: func(c modelcall.Call, sel string) []string {
-			return append(withModelFlag(nil, "--model", sel), "--respect-workspace-trust", "false", "-p", c.Prompt)
+		BuildArgs: func(_ modelcall.Call, sel string) []string {
+			return append(withModelFlag(nil, "--model", sel), "--respect-workspace-trust", "false", "-p")
 		},
-		ParseIdentity: parseDevinSelfReport,
-		ParsePayload:  selfReportEnvelopePayload, // strip the identity wrapper before schema parsing
+		// Print mode does not read a piped stdin (devin 3000.11.3 exits "it needs a prompt"), so the
+		// prompt goes in a private file the adapter passes as --prompt-file, never in argv.
+		promptFileFlag: "--prompt-file",
+		ParseIdentity:  parseDevinSelfReport,
+		ParsePayload:   selfReportEnvelopePayload, // strip the identity wrapper before schema parsing
 	}
 }
 
@@ -504,15 +580,93 @@ func parseDevinSelfReport(stdout, _ []byte, _ modelcall.Call) []modelcall.Candid
 	return []modelcall.Candidate{{Model: sr.Model}}
 }
 
-// parseAgySelfReport extracts a weak self-reported model from an Agy response (wrapper or bare) and
+// parseAgySelfReport extracts a weak self-reported model from an Agy answer (wrapper or bare) and
 // joins model and effort into the display-name form `--model` takes (e.g. "Gemini 3.1 Pro" + "High" →
 // "Gemini 3.1 Pro High"). It is recorded as a self-report, never compared with the request.
 func parseAgySelfReport(stdout, _ []byte, _ modelcall.Call) []modelcall.Candidate {
-	sr, ok := parseSelfReportEnvelope(stdout)
+	answer, ok := agyResponse(stdout)
+	if !ok {
+		return nil
+	}
+	sr, ok := parseSelfReportEnvelope(answer)
 	if !ok {
 		return nil
 	}
 	return []modelcall.Candidate{{Model: agyModelString(sr)}}
+}
+
+// agyStreamInput encodes the prompt as the one stream-json user message agy reads from stdin:
+// {"event":"user","message":{"content":"<prompt>"}} and a newline. JSON escaping keeps a multi-line
+// prompt on one line, so it is exactly one turn.
+func agyStreamInput(prompt string) []byte {
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	type message struct {
+		Content string `json:"content"`
+	}
+	// Encoding a struct of strings cannot fail.
+	_ = enc.Encode(struct {
+		Event   string  `json:"event"`
+		Message message `json:"message"`
+	}{"user", message{prompt}})
+	return b.Bytes()
+}
+
+// agyResponse returns the answer from agy's stream-json output: the `response` of the last `result`
+// event, only when its status is "SUCCESS". The answer is returned as is, even when it is empty or
+// only whitespace. ok is false for any other output, including a later result event that is
+// malformed or truncated, so an earlier success never stands in for the final one.
+func agyResponse(stdout []byte) ([]byte, bool) {
+	var answer string
+	ok := false
+	for line := range strings.SplitSeq(string(stdout), "\n") {
+		line = strings.TrimSpace(line)
+		var head struct {
+			Event string `json:"event"`
+		}
+		if json.Unmarshal([]byte(line), &head) != nil {
+			if strings.Contains(line, `"result"`) {
+				ok = false // a truncated or corrupt result event
+			}
+			continue
+		}
+		if head.Event != "result" {
+			continue
+		}
+		var ev struct {
+			Result *struct {
+				Status   string  `json:"status"`
+				Response *string `json:"response"`
+			} `json:"result"`
+		}
+		if json.Unmarshal([]byte(line), &ev) != nil || ev.Result == nil {
+			ok = false
+			continue
+		}
+		ok = ev.Result.Status == "SUCCESS" && ev.Result.Response != nil
+		if ok {
+			answer = *ev.Result.Response
+		}
+	}
+	if !ok {
+		return nil, false
+	}
+	return []byte(answer), true
+}
+
+// parseAgyPayload returns the answer from agy's stream-json output, with a self-report wrapper reduced
+// to its inner result. It returns nil when the turn did not succeed, so the caller falls back to raw
+// stdout.
+func parseAgyPayload(stdout, _ []byte, _ modelcall.Call) []byte {
+	answer, ok := agyResponse(stdout)
+	if !ok {
+		return nil
+	}
+	if inner := extractWrappedResult(answer); inner != nil {
+		return inner
+	}
+	return answer
 }
 
 // selfReportEnvelopePayload returns a self-report wrapper's inner `result` object for schema parsing,
@@ -530,11 +684,19 @@ func agyRecipe() Recipe {
 		Select:   noEffort(`agy-cli binds the reasoning tier into the model name, such as "Gemini 3.1 Pro (High)"`),
 		// agy has no approval-mode flag, so no read-only mode is requested. Its self-report is read
 		// from the identity wrapper the caller's prompt requests (see Recipes).
-		BuildArgs: func(c modelcall.Call, sel string) []string {
-			return append(withModelFlag(nil, "--model", sel), "-p", c.Prompt)
+		//
+		// `--print` takes the prompt only as an argument and ignores a piped stdin, so the recipe uses
+		// stream-json input instead: one NDJSON user message on stdin, which runs one turn and requires
+		// stream-json output (agy 1.5.23). The answer is the `response` of the final result event.
+		BuildArgs: func(_ modelcall.Call, sel string) []string {
+			return append(withModelFlag(nil, "--model", sel), "--input-format", "stream-json", "--output-format", "stream-json")
 		},
-		ParseIdentity: parseAgySelfReport,        // weak self-report (wrapper or bare) → display-name form
-		ParsePayload:  selfReportEnvelopePayload, // strip the identity wrapper before schema parsing
+		PromptOnStdin: true,
+		stdinBody:     agyStreamInput,
+		// The stdout is an event stream, so only a successful result event is an answer.
+		answerInPayloadOnly: true,
+		ParseIdentity:       parseAgySelfReport, // weak self-report (wrapper or bare) → display-name form
+		ParsePayload:        parseAgyPayload,    // the answer, with the identity wrapper stripped
 		// `agy models` lists the display names `--model` accepts (variant suffixes like
 		// "(High)"/"(Thinking)" encode the reasoning tier — name-bound, no separate effort).
 		Discovery: &Discovery{Args: []string{"models"}, Kind: "best_effort", Parse: parseAgyModels},
@@ -559,49 +721,4 @@ func geminiRecipe() Recipe {
 		},
 		PromptOnStdin: true,
 	}
-}
-
-// cursorRecipe drives Cursor's agent CLI, which routes to many models. The model is the cursor slug
-// (e.g. "composer-2.5", "gpt-5.6-sol-high"); the reasoning tier is name-bound in the slug, so there is
-// no separate effort flag. The CLI does not report the answering model, so identity is uncaptured.
-//
-// Cursor installs the CLI as both `cursor-agent` and `agent`. The recipe looks for `cursor-agent`:
-// `agent` is a generic name other CLIs also install (grok's installer replaces a `~/.local/bin/agent`
-// link with its own), and since this recipe has no identity evidence, a call that ran another vendor's
-// CLI would go unnoticed.
-func cursorRecipe() Recipe {
-	return Recipe{
-		Name: "cursor-cli", Detect: "cursor-agent",
-		Egress:   modelcall.Egress{Destination: "Cursor", Note: "routes onward to the provider behind the chosen Cursor model slug"},
-		Evidence: modelcall.EvidenceNone,
-		// CI=1 is safe for the same reason as gemini-cli, and --output-format json pins the output
-		// shape. `--version` output is identical under CI=1 (agent 2026.07.23).
-		Env:    map[string]string{"CI": "1"},
-		Select: noEffort(`cursor-cli binds the reasoning tier into the model slug, such as "gpt-5.6-sol-high"`),
-		BuildArgs: func(c modelcall.Call, sel string) []string {
-			// --print: non-interactive; --mode plan: read-only; --trust: skip the workspace-trust
-			// prompt; --output-format json: the response in `result`; --workspace: scope the agent to
-			// the caller's directory when one was supplied.
-			args := withModelFlag([]string{"--print", "--mode", "plan", "--trust", "--output-format", "json"}, "--model", sel)
-			if c.WorkDir != "" {
-				args = append(args, "--workspace", c.WorkDir)
-			}
-			return append(args, c.Prompt)
-		},
-		ParsePayload: parseCursorResult, // unwrap the `result` string from cursor's JSON envelope
-	}
-}
-
-// parseCursorResult extracts the response from a Cursor `agent --output-format json` envelope's
-// `result` field. It returns nil for other output or a reported error, so the caller falls back to
-// raw stdout.
-func parseCursorResult(stdout, _ []byte, _ modelcall.Call) []byte {
-	var env struct {
-		Result  string `json:"result"`
-		IsError bool   `json:"is_error"`
-	}
-	if json.Unmarshal(stdout, &env) != nil || env.IsError || env.Result == "" {
-		return nil
-	}
-	return []byte(env.Result)
 }

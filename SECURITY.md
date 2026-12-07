@@ -22,7 +22,9 @@ boundaries" in the [README](README.md)), for example
   output, or sent on a redirect to another host or to a destination the request could not have been
   sent to directly;
 - a call run in the caller's working directory when no `WorkDir` was given;
-- a prompt exposed in argv by a recipe documented to pass it on standard input;
+- a prompt exposed in argv by a built-in recipe, or a `devin-cli` prompt file readable by another user
+  (on Windows, beyond what the user's temporary directory allows) or left behind after the call
+  without a report in `Result.Stderr`;
 - a proven model mismatch reported as verified.
 
 Out of scope: anything the README lists as requested from the executor or dependent on outside

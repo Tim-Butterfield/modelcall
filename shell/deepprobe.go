@@ -37,8 +37,9 @@ const deepProbeFile = "# readiness probe\n\nThis throwaway directory exists only
 // ProbeDeep implements modelcall.DeepProber. It runs in its own temporary directory, which it makes a
 // git repository on a best-effort basis by running `git init`, `git add` and `git commit` from PATH
 // there (a missing or failing git is ignored). It never answers an interactive prompt: the child's
-// stdin carries at most the probe prompt (for a PromptOnStdin recipe) and the probe adds no arguments. A CLI blocked on a trust or login prompt is reported
-// with the fix a human must perform.
+// stdin carries at most the probe prompt, in the form the recipe sends it, and the probe adds no
+// arguments of its own. A CLI blocked on a trust or login prompt is reported with the fix a human must
+// perform.
 func (a *Adapter) ProbeDeep(ctx context.Context, spec modelcall.DeepProbeSpec) modelcall.ProbeResult {
 	bin, err := a.resolveBinary()
 	if err != nil {
@@ -95,9 +96,10 @@ func (a *Adapter) ProbeDeep(ctx context.Context, spec modelcall.DeepProbeSpec) m
 		}
 	}
 
-	// Exit 0 without an answer is not readiness.
+	// Exit 0 without an answer is not readiness. For a CLI whose stdout is an event stream, only a
+	// parsed answer counts: a failed or incomplete turn still prints events.
 	answer := string(res.Payload)
-	if strings.TrimSpace(answer) == "" {
+	if strings.TrimSpace(answer) == "" && !a.Recipe.answerInPayloadOnly {
 		answer = stdout
 	}
 	if strings.TrimSpace(answer) == "" {
