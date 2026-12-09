@@ -63,7 +63,11 @@ type pattern struct {
 var patterns = []pattern{
 	// Each alternative requires the provider to state it hit a limit (a refusal verb, an API error
 	// type, or the status envelopeMessage renders), since echoed workspace text may mention limits.
-	{QuotaExhausted, regexp.MustCompile(`(?i)rate[ _-]?limit_?error|(?:rate|usage|quota|credit)[ _-]?limits? ?[^.\n]{0,30}(?:exceeded|reached|hit\b|resets?\b|try again|retry after)|exceeded your [^.\n]{0,25}(?:quota|limit|credits)|quota (?:exceeded|exhausted)|too many requests|out of (?:credits|quota)|insufficient (?:credits|quota)|api_error_status=(?:429|529)|(?:status|code)[^\n]{0,8}\b429\b`)},
+	// `resource_exhausted` is the gRPC/Connect status code for a quota or capacity refusal, which xAI
+	// (grok-cli) and Google (agy-cli, gemini) both report, so it is matched for every adapter; it is an
+	// identifier, not a phrase prose uses. "High Load" is xAI's capacity refusal, matched only after an
+	// `Error:` prefix because the bare words are ordinary prose.
+	{QuotaExhausted, regexp.MustCompile(`(?i)rate[ _-]?limit_?error|(?:rate|usage|quota|credit)[ _-]?limits? ?[^.\n]{0,30}(?:exceeded|reached|hit\b|resets?\b|try again|retry after)|exceeded your [^.\n]{0,25}(?:quota|limit|credits)|quota (?:exceeded|exhausted)|too many requests|out of (?:credits|quota)|insufficient (?:credits|quota)|api_error_status=(?:429|529)|(?:status|code)[^\n]{0,8}\b429\b|\bresource_exhausted\b|\berror: ?high load\b`)},
 	// xAI's service-side refusal as grok-cli reports it (an HTTP 403 whose message carries this text).
 	{ContentRefused, regexp.MustCompile(`(?i)permission-denied: I.{1,3}m sorry, I can.{1,3}t help with that request`)},
 	{FolderTrust, regexp.MustCompile(`(?i)trusted directory|--skip-git-repo-check|folder[ -]?trust|not inside a (?:trusted|git)|do you trust`)},

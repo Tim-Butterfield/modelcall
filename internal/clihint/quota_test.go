@@ -64,6 +64,33 @@ func TestQuota_FromEachCLIsOwnStructuredStatus(t *testing.T) {
 	}
 }
 
+// grok-cli exits 1 with xAI's capacity refusal on stderr. The gRPC status `resource_exhausted` is shared
+// with Google's CLIs, so each half is checked on its own as well as in the observed line.
+func TestQuota_GrokHighLoadResourceExhausted(t *testing.T) {
+	for _, tc := range []struct{ name, stderr string }{
+		{"grok-cli observed stderr", "Error: High Load: [resource_exhausted] Error"},
+		{"grpc status alone", "request failed: [resource_exhausted]"},
+		{"google status form", `{"status":"RESOURCE_EXHAUSTED","error_code":429}`},
+		{"high load alone", "Error: High Load"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ForFailure(Failure{Stderr: tc.stderr, ExitCode: 1, Adapter: "grok-cli"}); got != QuotaExhausted {
+				t.Errorf("signal = %q, want %q\n  from: %s", got, QuotaExhausted, tc.stderr)
+			}
+		})
+	}
+	// The words without the error prefix, or the status spelled as prose, are not a refusal.
+	for _, text := range []string{
+		"the service stays responsive under high load",
+		"High load on the database is expected during the nightly batch.",
+		"the pool's resources were exhausted by the test",
+	} {
+		if got := ForFailure(Failure{Stderr: text, ExitCode: 1, Adapter: "grok-cli"}); got == QuotaExhausted {
+			t.Errorf("classified prose as a quota refusal:\n  %s", text)
+		}
+	}
+}
+
 // The quota matchers do not fire on text that merely discusses rate limits or statuses. Reviewed source
 // can reach them when echo subtraction is imperfect, and matching those words would misreport a real
 // failure as a quota wait.
