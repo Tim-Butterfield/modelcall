@@ -479,7 +479,8 @@ func (a *Adapter) Invoke(ctx context.Context, c modelcall.Call) (res modelcall.R
 		}
 	})
 	// A response that arrives after the deadline or a cancellation (an agent answering during its
-	// termination grace period) is still a timed-out or cancelled call.
+	// termination grace period, which exists on Unix only; on Windows the agent is killed at once) is
+	// still a timed-out or cancelled call.
 	if perr == nil && ctx.Err() != nil {
 		perr = ctx.Err()
 	}

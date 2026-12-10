@@ -843,19 +843,29 @@ func TestInvoke_LateReplyIsTimeout(t *testing.T) {
 	if !errors.Is(err, context.DeadlineExceeded) || res.ExitCode != 124 {
 		t.Fatalf("want a timeout, got exit %d err %v", res.ExitCode, err)
 	}
-	// The late response still reports what the turn used and why it stopped.
+	// The late response, which arrives only where the agent gets a grace period before it is killed,
+	// still reports what the turn used and why it stopped.
+	if !termGrace {
+		return
+	}
 	if u := res.Usage; !u.HasInputTokens || u.InputTokens != 7 || !u.HasOutputTokens || u.OutputTokens != 3 || res.FinishReason != modelcall.FinishEndTurn {
 		t.Errorf("late reply usage %+v finish %q, want 7/3 end_turn", res.Usage, res.FinishReason)
 	}
 }
 
-// An RPC error that arrives after the deadline is still a timeout, but its refusal is classified.
+// An RPC error that arrives after the deadline is still a timeout, but its refusal is classified. It
+// can arrive only where the agent gets a grace period before it is killed; elsewhere the call is a
+// plain timeout.
 func TestInvoke_LateRPCErrorIsClassified(t *testing.T) {
 	a := fakeAdapter("m", `{"ok":true}`, "late_rpcerr:429 Too Many Requests: rate limit exceeded")
 	a.Timeout = 300 * time.Millisecond
 	res, err := a.Invoke(context.Background(), call("m"))
-	if !errors.Is(err, context.DeadlineExceeded) || res.ExitCode != 124 || res.Signal != modelcall.SignalRateLimited {
-		t.Errorf("exit %d signal %q err %v, want 124 rate_limited deadline", res.ExitCode, res.Signal, err)
+	want := modelcall.SignalTimeout
+	if termGrace {
+		want = modelcall.SignalRateLimited
+	}
+	if !errors.Is(err, context.DeadlineExceeded) || res.ExitCode != 124 || res.Signal != want {
+		t.Errorf("exit %d signal %q err %v, want 124 %s deadline", res.ExitCode, res.Signal, err, want)
 	}
 }
 

@@ -17,6 +17,10 @@ import (
 // ignoreTerm makes the fake agent ignore the termination request, as a wedged agent would.
 func ignoreTerm() { signal.Ignore(syscall.SIGTERM) }
 
+// termGrace is true: the agent gets SIGTERM and a grace period before it is killed, so a reply it
+// sends during that period still arrives.
+const termGrace = true
+
 // spawnOrphanHoldingStdin starts a short-lived process in its own session that inherits stdin and never
 // reads it, as a detached descendant of a real agent might; a process-group kill does not reach it.
 func spawnOrphanHoldingStdin() {
