@@ -17,6 +17,12 @@ import (
 // through the grok-cli recipe over a fake binary.
 func grokRun(t *testing.T, name string, c modelcall.Call) (modelcall.Result, error) {
 	t.Helper()
+	return grokRunRecipe(t, grokRecipe(), name, c)
+}
+
+// grokRunRecipe is grokRun with a caller-supplied recipe.
+func grokRunRecipe(t *testing.T, rec Recipe, name string, c modelcall.Call) (modelcall.Result, error) {
+	t.Helper()
 	dir := filepath.Join("testdata", "grok", name)
 	for _, f := range []string{"stdout.txt", "stderr.txt", "exit-code.txt"} {
 		if _, err := os.Stat(filepath.Join(dir, f)); err != nil {
@@ -32,7 +38,22 @@ func grokRun(t *testing.T, name string, c modelcall.Call) (modelcall.Result, err
 	if c.Prompt == "" {
 		c.Prompt = "p"
 	}
-	return New(grokRecipe(), bin, time.Minute).Invoke(context.Background(), c)
+	return New(rec, bin, time.Minute).Invoke(context.Background(), c)
+}
+
+// evidenceFor only ever weakens: a recipe declared below proving keeps its tier even for a -build
+// reply grokEvidence would call proving, so a different model is recorded, never a mismatch.
+func TestGrok_EvidenceHookNeverStrengthens(t *testing.T) {
+	for _, declared := range []modelcall.Evidence{modelcall.EvidenceReported, modelcall.EvidenceSelfReport} {
+		for fixture, served := range map[string]string{"real-envelope-4-7-build": "grok-4.7-build", "real-cursor-envelope-4-7": "grok-4.7"} {
+			rec := grokRecipe()
+			rec.Evidence = declared
+			res, err := grokRunRecipe(t, rec, fixture, modelcall.Call{Model: "grok-4.6"})
+			if err != nil || res.Identity.Evidence() != declared || res.Identity.Served() != served {
+				t.Errorf("declared %s, %s: err=%v evidence=%s served=%q", declared, fixture, err, res.Identity.Evidence(), res.Identity.Served())
+			}
+		}
+	}
 }
 
 // The real envelope names the API's serving model, grok-4.7-build, for a grok-4.7 request: an exact
@@ -105,6 +126,126 @@ func TestGrok_ErrorSignals(t *testing.T) {
 	}
 }
 
+// Under a cursor.com sign-in the reply goes through Cursor-managed inference and names the requested id
+// unchanged (no -build), so the name is recorded as reported: it may repeat the request, and it never
+// fails a call, even against a different request.
+func TestGrok_CursorEnvelopeIsReported(t *testing.T) {
+	for _, tc := range []struct {
+		fixture string
+		call    modelcall.Call
+	}{
+		{"real-cursor-envelope-4-7", modelcall.Call{Model: "grok-4.7", Effort: "low"}},
+		{"real-cursor-envelope-4-7-high", modelcall.Call{Model: "grok-4.7", Effort: "high"}},
+		{"real-cursor-envelope-4-7", modelcall.Call{Model: "grok-4.6"}},
+		{"real-cursor-envelope-4-7", modelcall.Call{}},
+	} {
+		res, err := grokRun(t, tc.fixture, tc.call)
+		if err != nil {
+			t.Fatalf("%s %q: %v", tc.fixture, tc.call.Model, err)
+		}
+		id := res.Identity
+		if id.Status() != modelcall.StatusReported || id.Evidence() != modelcall.EvidenceReported || id.Served() != "grok-4.7" {
+			t.Errorf("%s %q: identity = %s evidence=%s served=%q, want reported grok-4.7", tc.fixture, tc.call.Model, id.Status(), id.Evidence(), id.Served())
+		}
+		if string(res.Payload) != "PONG" {
+			t.Errorf("%s: payload = %q", tc.fixture, res.Payload)
+		}
+	}
+}
+
+// grok 2.0's refusal of an id the cursor.com sign-in does not offer classifies as an invalid model.
+func TestGrok_CursorCannotUseModel(t *testing.T) {
+	res, err := grokRun(t, "real-cursor-error-cannot-use-model", modelcall.Call{Model: "grok-4.7-build-fast", Effort: "low"})
+	if err != nil || res.ExitCode != 1 || res.Signal != modelcall.SignalModelInvalid {
+		t.Errorf("exit=%d signal=%q err=%v", res.ExitCode, res.Signal, err)
+	}
+	if res.Identity.Status() != modelcall.StatusUnknown || res.Payload != nil {
+		t.Errorf("a failed call records no served model or payload: %s %q", res.Identity.Status(), res.Payload)
+	}
+}
+
+// A model name ending in a reasoning level is refused before spawning, with a hint naming the base id
+// and the Effort to pass; other names, including a -fast variant and a -build serving name, pass.
+func TestGrok_EffortSuffixedModelRefused(t *testing.T) {
+	for in, hint := range map[string]string{
+		"grok-4.7-low":         `use Model "grok-4.7" with Effort "low"`,
+		"grok-4.7-medium":      `use Model "grok-4.7" with Effort "medium"`,
+		"grok-4.7-high":        `use Model "grok-4.7" with Effort "high"`,
+		"grok-4.7-xhigh":       `use Model "grok-4.7" with Effort "xhigh"`,
+		"GROK-4.7-HIGH":        `use Model "GROK-4.7" with Effort "high"`,
+		" grok-4.7-high ":      `use Model "grok-4.7" with Effort "high"`,
+		"claude-opus-5-5-high": `use Model "claude-opus-5-5" with Effort "high"`,
+	} {
+		_, err := grokSelect(modelcall.Call{Model: in})
+		if err == nil || !strings.Contains(err.Error(), hint) {
+			t.Errorf("grokSelect(%q) = %v, want an error containing %s", in, err, hint)
+		}
+	}
+	for _, ok := range []string{"grok-4.7", "grok-4.7-build-fast", "grok-4.7-high-fast", "high", "-high", "composer-2.5", ""} {
+		if sel, err := grokSelect(modelcall.Call{Model: ok}); err != nil || sel != ok {
+			t.Errorf("grokSelect(%q) = %q, %v; want it passed unchanged", ok, sel, err)
+		}
+	}
+	// The refusal comes before anything is spawned: the fixture's binary never runs.
+	res, err := grokRun(t, "real-cursor-envelope-4-7-high", modelcall.Call{Model: "grok-4.7-high"})
+	if err == nil || len(res.Stdout) != 0 || res.Payload != nil {
+		t.Errorf("grok-4.7-high: err=%v stdout=%q", err, res.Stdout)
+	}
+}
+
+// Only a reply whose every name has a -build segment, the xAI API's serving form, is proving.
+func TestGrok_Evidence(t *testing.T) {
+	for _, tc := range []struct {
+		names []string
+		want  modelcall.Evidence
+	}{
+		{[]string{"grok-4.7-build"}, modelcall.EvidenceProving},
+		{[]string{"GROK-4.7-BUILD"}, modelcall.EvidenceProving},
+		{[]string{"grok-4.7-build-fast"}, modelcall.EvidenceProving},
+		{[]string{" grok-4.6-build "}, modelcall.EvidenceProving},
+		{[]string{"grok-4.7"}, modelcall.EvidenceReported},
+		{[]string{"grok-4.7-builder"}, modelcall.EvidenceReported},
+		{[]string{"claude-opus-5-5"}, modelcall.EvidenceReported},
+		{[]string{"grok-4.7-build", "grok-4.7"}, modelcall.EvidenceReported},
+	} {
+		var cands []modelcall.Candidate
+		for _, n := range tc.names {
+			cands = append(cands, modelcall.Candidate{Model: n, Weight: 1})
+		}
+		if got := grokEvidence(cands); got != tc.want {
+			t.Errorf("grokEvidence(%q) = %s, want %s", tc.names, got, tc.want)
+		}
+	}
+	// Only the producers the judge weighs count: a blank or non-producing key cannot veto proving.
+	for _, tc := range []struct {
+		name  string
+		cands []modelcall.Candidate
+		want  modelcall.Evidence
+	}{
+		{"zero-weight sidecar", []modelcall.Candidate{{Model: "grok-4.7-build-fast", Weight: 28}, {Model: "sidecar", Weight: 0}}, modelcall.EvidenceProving},
+		{"blank key", []modelcall.Candidate{{Model: "grok-4.7-build", Weight: 5}, {Model: "  ", Weight: 0}}, modelcall.EvidenceProving},
+		{"producing non-build key", []modelcall.Candidate{{Model: "grok-4.7-build", Weight: 5}, {Model: "grok-4.7", Weight: 1}}, modelcall.EvidenceReported},
+		{"no weights at all", []modelcall.Candidate{{Model: "grok-4.7-build"}, {Model: "grok-4.7"}}, modelcall.EvidenceReported},
+		{"no weights, all build", []modelcall.Candidate{{Model: "grok-4.7-build"}}, modelcall.EvidenceProving},
+		{"only blank", []modelcall.Candidate{{Model: " "}}, modelcall.EvidenceReported},
+	} {
+		if got := grokEvidence(tc.cands); got != tc.want {
+			t.Errorf("%s: grokEvidence = %s, want %s", tc.name, got, tc.want)
+		}
+	}
+}
+
+// End to end: a substituted producer beside a non-producing key without -build is still a proven
+// mismatch.
+func TestGrok_NonProducingKeyKeepsMismatch(t *testing.T) {
+	const out = `{"text":"OK","stopReason":"end_turn","modelUsage":{"grok-4.7-build-fast":{"outputTokens":28},"sidecar":{"outputTokens":0}}}`
+	bin := fakeBinPrinting(t, out)
+	res, err := New(grokRecipe(), bin, time.Minute).Invoke(context.Background(), modelcall.Call{Model: "grok-4.7", Prompt: "p"})
+	if !errors.Is(err, modelcall.ErrMismatch) || res.Identity.Served() != "grok-4.7-build-fast" {
+		t.Errorf("err=%v status=%s served=%q", err, res.Identity.Status(), res.Identity.Served())
+	}
+}
+
 // The payload parser follows grok's documented json object: `text`, or `result` when `text` is
 // absent; only an end_turn stop that is not an error yields an answer.
 func TestGrok_PayloadShapes(t *testing.T) {
@@ -119,6 +260,7 @@ func TestGrok_PayloadShapes(t *testing.T) {
 		{"error object", `{"type":"error","text":"partial","stopReason":"end_turn",` + usage + `}`, ""},
 		{"unknown stop reason", `{"text":"A","stopReason":"hook_stopped",` + usage + `}`, ""},
 		{"max tokens", `{"text":"A","stopReason":"max_tokens",` + usage + `}`, ""},
+		{"end_turn spelled differently", `{"text":"A","stopReason":" End_Turn ",` + usage + `}`, "A"},
 		{"no stop reason", `{"text":"A",` + usage + `}`, ""},
 		{"no modelUsage", `{"text":"A","stopReason":"end_turn"}`, ""},
 		{"not json", `A`, ""},
@@ -163,10 +305,12 @@ func TestGrok_Env(t *testing.T) {
 	}
 }
 
-// The egress record says a third-party or config-overridden model id leaves xAI.
+// The egress record says a cursor.com sign-in sends the prompt to Cursor-managed inference first, and
+// that a third-party or config-overridden model id leaves xAI.
 func TestGrok_EgressNote(t *testing.T) {
 	e, ok := EgressFor("grok-cli")
-	if !ok || e.Destination != "xAI" || e.Local || !strings.Contains(e.Note, "third-party") || !strings.Contains(e.Note, "config.toml") {
+	if !ok || e.Destination != "xAI" || e.Local || !strings.Contains(e.Note, "Cursor-managed inference") ||
+		!strings.Contains(e.Note, "third-party") || !strings.Contains(e.Note, "config.toml") {
 		t.Errorf("egress = %+v ok=%v", e, ok)
 	}
 }

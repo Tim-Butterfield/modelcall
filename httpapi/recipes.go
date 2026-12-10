@@ -20,7 +20,9 @@ func Recipes() map[string]Recipe {
 
 // Anthropic returns the preset for Anthropic's Messages API: the key in ANTHROPIC_API_KEY (sent as
 // x-api-key), a readiness probe that lists models, the response's model field as proving evidence,
-// Call.Effort sent as {"output_config":{"effort":…}}, and max_tokens 16000, which the API requires.
+// Call.Effort sent as {"output_config":{"effort":…}}, Call.Fast sent as {"speed":"fast"} (fast mode,
+// which only some models support; the API rejects it for the others, and usage.speed reports the speed
+// that served the call), and max_tokens 16000, which the API requires.
 //
 // The model field is the service's report of the model that answered: a request for the undated alias
 // claude-haiku-4-5 came back as claude-haiku-4-5-20251001, so the field is not an echo of the request.
@@ -42,12 +44,15 @@ func Anthropic() Recipe {
 		ProbePath:   "/models",
 		EffortParam: "output_config.effort",
 		Fields:      map[string]any{"max_tokens": 16000},
+		FastFields:  map[string]any{"speed": "fast"},
 	}
 }
 
 // OpenAI returns the preset for OpenAI's chat-completions API: the key in OPENAI_API_KEY, a readiness
-// probe that lists models, the response's model field as proving evidence, and Call.Effort sent as
-// reasoning_effort.
+// probe that lists models, the response's model field as proving evidence, Call.Effort sent as
+// reasoning_effort, and Call.Fast sent as {"service_tier":"priority"}, OpenAI's fast mode. The
+// response's service_tier names the tier that served the call, which Usage.Speed reports as "fast"
+// for "priority" and "standard" for "default" (also what a downgraded request comes back as).
 //
 // The model field is the service's report of the model that answered: a request for the undated alias
 // gpt-5.4-nano came back as gpt-5.4-nano-2026-03-17, so the field is not an echo of the request. A
@@ -67,6 +72,7 @@ func OpenAI() Recipe {
 		BaseURL:  "https://api.openai.com/v1", KeyEnv: "OPENAI_API_KEY",
 		ProbePath:   "/models",
 		EffortParam: "reasoning_effort",
+		FastFields:  map[string]any{"service_tier": "priority"},
 	}
 }
 
@@ -94,7 +100,8 @@ func isDigit(c byte) bool { return c >= '0' && c <= '9' }
 // OpenRouter returns the OpenRouter preset: the key in OPENROUTER_API_KEY, a readiness probe at /key,
 // the response's model field treated as proving evidence, a request that OpenRouter route only to
 // providers that do not collect prompts, Call.Effort sent as {"reasoning":{"effort":…}}, and the
-// library's default app attribution (see Attribution).
+// library's default app attribution (see Attribution). It has no FastFields: OpenRouter documents no
+// request field that selects an upstream provider's fast mode, so a Fast call is refused.
 func OpenRouter() Recipe {
 	return Recipe{
 		Name: "openrouter", Title: "OpenRouter",
@@ -137,7 +144,8 @@ func OpenRouter() Recipe {
 // set it on the returned recipe when the destination is known. The recipe carries no attribution and
 // no extra request fields. EffortParam is empty because the protocol defines no common effort field,
 // so a call with an Effort is refused before sending; set EffortParam on the returned recipe (for
-// example "reasoning_effort") for a server known to take one.
+// example "reasoning_effort") for a server known to take one. FastFields is empty for the same reason,
+// so a Fast call is refused; set it for a server with a fast mode.
 func OpenAICompatible(name, baseURL string) Recipe {
 	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	r := Recipe{

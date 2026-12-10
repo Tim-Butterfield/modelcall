@@ -52,6 +52,11 @@ type Call struct {
 	// Effort is the requested reasoning effort. Its meaning is adapter-specific, and it is never
 	// verified.
 	Effort string
+	// Fast asks for the executor's faster serving mode for this call, which usually costs more, such as
+	// Anthropic's fast mode or OpenAI's priority tier. An adapter with no way to pass it refuses the
+	// call before anything is sent, as it does an Effort it cannot pass. It is requested, not verified:
+	// Result.Usage.Speed reports the speed that served the call where the executor says.
+	Fast bool
 	// Prompt is the full text sent to the model. It must not be empty.
 	Prompt string
 	// WorkDir is the directory the executor runs in and may read. Empty means a fresh private temporary

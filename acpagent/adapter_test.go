@@ -105,6 +105,12 @@ func runFakeACPServer(model, answer, mode string) {
 	}
 	config := mode == "config" || mode == "set_fails" || mode == "readback_differs" || mode == "drift"
 	replacedModels := false // mode_replaces_models: set once the session enters a read-only mode
+
+	// stderr503_<mode>: a capacity diagnostic on stderr, then <mode>.
+	if rest, ok := strings.CutPrefix(mode, "stderr503_"); ok {
+		_, _ = os.Stderr.WriteString("Error: HTTP 503 Service Unavailable\n")
+		mode = rest
+	}
 	if mode == "noisy_stderr" {
 		go func() {
 			for {
@@ -267,7 +273,7 @@ func runFakeACPServer(model, answer, mode string) {
 			if mode == "slow_prompt_long" { // outlives a startup budget generous enough for slow CI runners
 				time.Sleep(3500 * time.Millisecond)
 			}
-			if mode == "late_reply" { // answer successfully, but only after the caller's deadline
+			if mode == "late_reply" || strings.HasPrefix(mode, "late_rpcerr:") { // reply only after the caller's deadline
 				ignoreTerm()
 				time.Sleep(700 * time.Millisecond)
 			}
@@ -283,8 +289,25 @@ func runFakeACPServer(model, answer, mode string) {
 				replyErr(m.ID, "the turn failed")
 				continue
 			}
+			if msg, ok := strings.CutPrefix(mode, "late_rpcerr:"); ok {
+				replyErr(m.ID, msg)
+				continue
+			}
+			if msg, ok := strings.CutPrefix(mode, "rpcerr:"); ok { // a provider refusal reported as an RPC error
+				replyErr(m.ID, msg)
+				continue
+			}
 			if stop, ok := strings.CutPrefix(mode, "stop_"); ok { // stop_cancelled, stop_refusal, ...
 				reply(m.ID, map[string]any{"stopReason": stop})
+				continue
+			}
+			if stop, ok := strings.CutPrefix(mode, "usage_"); ok { // usage_end_turn, usage_refusal
+				// gemini 0.73.0's session/prompt response, recorded 2026-12-10.
+				reply(m.ID, json.RawMessage(`{"stopReason":"`+stop+`","usage":{"inputTokens":10420,"outputTokens":2,"thoughtTokens":40,"totalTokens":10422},"_meta":{"quota":{"token_count":{"input_tokens":10420,"output_tokens":2}}}}`))
+				continue
+			}
+			if mode == "late_reply" {
+				reply(m.ID, map[string]any{"stopReason": "end_turn", "usage": map[string]any{"inputTokens": 7, "outputTokens": 3}})
 				continue
 			}
 			reply(m.ID, map[string]any{"stopReason": "end_turn"})
@@ -819,6 +842,20 @@ func TestInvoke_LateReplyIsTimeout(t *testing.T) {
 	res, err := a.Invoke(context.Background(), call("m"))
 	if !errors.Is(err, context.DeadlineExceeded) || res.ExitCode != 124 {
 		t.Fatalf("want a timeout, got exit %d err %v", res.ExitCode, err)
+	}
+	// The late response still reports what the turn used and why it stopped.
+	if u := res.Usage; !u.HasInputTokens || u.InputTokens != 7 || !u.HasOutputTokens || u.OutputTokens != 3 || res.FinishReason != modelcall.FinishEndTurn {
+		t.Errorf("late reply usage %+v finish %q, want 7/3 end_turn", res.Usage, res.FinishReason)
+	}
+}
+
+// An RPC error that arrives after the deadline is still a timeout, but its refusal is classified.
+func TestInvoke_LateRPCErrorIsClassified(t *testing.T) {
+	a := fakeAdapter("m", `{"ok":true}`, "late_rpcerr:429 Too Many Requests: rate limit exceeded")
+	a.Timeout = 300 * time.Millisecond
+	res, err := a.Invoke(context.Background(), call("m"))
+	if !errors.Is(err, context.DeadlineExceeded) || res.ExitCode != 124 || res.Signal != modelcall.SignalRateLimited {
+		t.Errorf("exit %d signal %q err %v, want 124 rate_limited deadline", res.ExitCode, res.Signal, err)
 	}
 }
 

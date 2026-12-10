@@ -3,6 +3,7 @@ package shell
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os/exec"
 	"strings"
@@ -39,8 +40,9 @@ func (a *Adapter) DiscoveryMechanism() (string, string) {
 }
 
 // ListModels implements modelcall.Lister: it runs the recipe's listing command under a timeout and parses
-// the output. Errors say why discovery failed (binary missing, non-zero exit, unparseable output).
-func (a *Adapter) ListModels(ctx context.Context) ([]modelcall.DiscoveredModel, error) {
+// the output. Errors say why discovery failed (binary missing, non-zero exit, unparseable output). A
+// temporary home directory (see Recipe.homeEnv) that could not be removed is reported as an error too.
+func (a *Adapter) ListModels(ctx context.Context) (models []modelcall.DiscoveredModel, err error) {
 	d := a.Recipe.Discovery
 	if d == nil {
 		return nil, fmt.Errorf("%s has no model-discovery mechanism", a.Recipe.Name)
@@ -60,8 +62,17 @@ func (a *Adapter) ListModels(ctx context.Context) ([]modelcall.DiscoveredModel, 
 	dctx, cancel := context.WithTimeout(ctx, discoveryTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(dctx, bin, d.Args...)
-	cmd.Dir = dir                                                      // containment: never the caller's directory
-	cmd.Env = proc.HardenedEnvWith(a.Recipe.Env, a.Recipe.UnsetEnv...) // one env policy per recipe, on every spawn site
+	cmd.Dir = dir                          // containment: never the caller's directory
+	env, cleanupHome, eerr := a.spawnEnv() // one env policy per recipe, on every spawn site
+	if eerr != nil {
+		return nil, fmt.Errorf("discovery unavailable: %v", eerr)
+	}
+	defer func() {
+		if cerr := cleanupHome(); cerr != nil {
+			err = errors.Join(err, fmt.Errorf("could not remove the temporary home directory: %w", cerr))
+		}
+	}()
+	cmd.Env = env
 	stdout := &cappedBuffer{max: 4 << 20}
 	stderr := &cappedBuffer{max: 256 << 10}
 	cmd.Stdout, cmd.Stderr = stdout, stderr

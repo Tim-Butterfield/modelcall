@@ -56,6 +56,7 @@ import (
 	"github.com/Tim-Butterfield/modelcall"
 	"github.com/Tim-Butterfield/modelcall/internal/acpframe"
 	"github.com/Tim-Butterfield/modelcall/internal/clihint"
+	"github.com/Tim-Butterfield/modelcall/internal/finish"
 	"github.com/Tim-Butterfield/modelcall/internal/proc"
 )
 
@@ -357,16 +358,20 @@ func matchValue(offered []string, want string) (pick string, many []string) {
 // missing binary returns modelcall.ExitCodeNotFound; a protocol or handshake failure (e.g. an
 // account-gated `session/new`) returns a non-nil error; a requested model the agent does not offer, or
 // a base name that matches several offered variants, returns modelcall.ExitCodeRefused and an error
-// wrapping modelcall.ErrModelUnavailable before the prompt is sent; a non-empty Effort returns
-// modelcall.ExitCodeRefused before the agent is started. A failed or refused valid call still records the
+// wrapping modelcall.ErrModelUnavailable before the prompt is sent; a non-empty Effort or a Fast call
+// returns modelcall.ExitCodeRefused before the agent is started, since ACP defines neither setting. A failed or refused valid call still records the
 // request in an Identity with StatusUnknown, and keeps whatever reply text had already arrived.
 //
 // A turn whose stopReason is anything but end_turn (cancelled, refusal, max_tokens,
 // max_turn_requests) returns ExitCode 1 with a nil error and no Payload, its reason appended to
-// Stderr; a refusal sets Signal to modelcall.SignalContentRefused.
+// Stderr; a refusal sets Signal to modelcall.SignalContentRefused. FinishReason reports the
+// stopReason, normalized, for every turn that sent one.
 //
 // Stdout holds the full aggregated reply (capped at 32 MiB). Payload is the first valid JSON object
-// in the reply, a convenience for JSON-answering prompts; it is nil when the reply holds none.
+// in the reply, a convenience for JSON-answering prompts; it is nil when the reply holds none. Usage
+// holds the token counts of the session/prompt response's `usage` (input, output, cache reads and
+// writes, thought tokens), when the agent sends one, including for a turn that did not end normally;
+// ACP agents report no cost.
 func (a *Adapter) Invoke(ctx context.Context, c modelcall.Call) (res modelcall.Result, err error) {
 	// Optional per-invocation diagnostic, emitted on every return path, including a call refused
 	// before the agent starts (bin is then empty).
@@ -380,6 +385,10 @@ func (a *Adapter) Invoke(ctx context.Context, c modelcall.Call) (res modelcall.R
 	}
 	if c.Effort != "" {
 		e := fmt.Errorf("%s: refusing to call: effort %q was requested but ACP defines no effort setting, so the agent would never receive it", a.Recipe.Name, c.Effort)
+		return unjudged(c, "", modelcall.Result{ExitCode: modelcall.ExitCodeRefused, Stderr: []byte(e.Error())}), e
+	}
+	if c.Fast {
+		e := fmt.Errorf("%s: refusing to call: fast mode was requested but ACP defines no speed setting, so the agent would never receive it", a.Recipe.Name)
 		return unjudged(c, "", modelcall.Result{ExitCode: modelcall.ExitCodeRefused, Stderr: []byte(e.Error())}), e
 	}
 	bin, berr := a.resolveBinary()
@@ -479,6 +488,9 @@ func (a *Adapter) Invoke(ctx context.Context, c modelcall.Call) (res modelcall.R
 	if perr != nil {
 		fres, ferr := a.failResult(ctx, parent, s.stderr.Bytes(), c.Prompt, fmt.Errorf("%s: session/prompt: %w", a.Recipe.Name, perr))
 		fres.Stdout = reply.Bytes()
+		// A response that did arrive (late) still reports what the turn used and why it stopped; a
+		// failed request leaves presult empty, so both stay unreported.
+		fres.Usage, fres.FinishReason = promptUsage(presult), finish.Reason(stopReason(presult))
 		return unjudged(c, sel.value, fres), ferr
 	}
 	if drift != "" {
@@ -487,7 +499,8 @@ func (a *Adapter) Invoke(ctx context.Context, c modelcall.Call) (res modelcall.R
 	}
 
 	full := reply.Bytes()
-	res = modelcall.Result{Stdout: full, Stderr: s.stderr.Bytes()}
+	res = modelcall.Result{Stdout: full, Stderr: s.stderr.Bytes(), Usage: promptUsage(presult),
+		FinishReason: finish.Reason(stopReason(presult))}
 	for _, b := range [...]struct {
 		name string
 		buf  *cappedBuffer
@@ -498,12 +511,15 @@ func (a *Adapter) Invoke(ctx context.Context, c modelcall.Call) (res modelcall.R
 	}
 	// A turn that did not end normally (cancelled, refused, cut off by a token or turn limit) is a
 	// failed call: its reply is partial, so it carries no Payload and a non-zero ExitCode.
-	if stop := stopReason(presult); stop != "" && stop != "end_turn" {
+	if stop := stopReason(presult); stop != "" && finish.Reason(stop) != modelcall.FinishEndTurn {
 		res.ExitCode = 1
-		res.Stderr = fmt.Appendf(res.Stderr, "\n%s: the turn ended with stopReason %q, not end_turn\n", a.Recipe.Name, stop)
-		if stop == "refusal" {
-			res.Signal = modelcall.SignalContentRefused
+		// The agent's stderr is classified like any failure's (the stop-reason line added below is our
+		// own), and a refusal is ranked with it, so a capacity or quota diagnostic still comes first.
+		res.Signal = clihint.ForFailure(clihint.Failure{Stderr: string(res.Stderr), Prompt: c.Prompt, ExitCode: 1, Adapter: a.Recipe.Name})
+		if finish.Reason(stop) == modelcall.FinishRefusal {
+			res.Signal = clihint.Stronger(res.Signal, modelcall.SignalContentRefused)
 		}
+		res.Stderr = fmt.Appendf(res.Stderr, "\n%s: the turn ended with stopReason %q, not end_turn\n", a.Recipe.Name, stop)
 		// A failed turn did not accept our selection in any meaningful sense.
 		if obs.Evidence == modelcall.EvidenceAccepted {
 			obs.Evidence = modelcall.EvidenceNone
@@ -524,6 +540,40 @@ func stopReason(result json.RawMessage) string {
 	}
 	_ = json.Unmarshal(result, &r)
 	return strings.TrimSpace(r.StopReason)
+}
+
+// promptUsage returns the token counts of a session/prompt response's `usage` object, each flagged
+// only when present. Every count is taken as the agent reports it: agents differ on whether cached and
+// reasoning ("thought") tokens are inside inputTokens and outputTokens (gemini 0.73.0 reported
+// thoughtTokens 40 outside outputTokens 2 and totalTokens 10422 = input + output), so the separate
+// counts are reported alongside and never added in. ACP agents report no cost in the response (gemini
+// 0.73.0 and copilot 1.0.124, measured 2026-12-10; their usage_update notifications report
+// context-window size only), so CostUSD is never filled.
+func promptUsage(result json.RawMessage) modelcall.Usage {
+	var r struct {
+		Usage *struct {
+			InputTokens       *int64 `json:"inputTokens"`
+			OutputTokens      *int64 `json:"outputTokens"`
+			CachedReadTokens  *int64 `json:"cachedReadTokens"`
+			CachedWriteTokens *int64 `json:"cachedWriteTokens"`
+			ThoughtTokens     *int64 `json:"thoughtTokens"`
+		} `json:"usage"`
+	}
+	var u modelcall.Usage
+	if json.Unmarshal(result, &r) != nil || r.Usage == nil {
+		return u
+	}
+	set := func(p *int64, n *int64, has *bool) {
+		if p != nil {
+			*n, *has = *p, true
+		}
+	}
+	set(r.Usage.InputTokens, &u.InputTokens, &u.HasInputTokens)
+	set(r.Usage.OutputTokens, &u.OutputTokens, &u.HasOutputTokens)
+	set(r.Usage.CachedReadTokens, &u.CacheReadTokens, &u.HasCacheReadTokens)
+	set(r.Usage.CachedWriteTokens, &u.CacheWriteTokens, &u.HasCacheWriteTokens)
+	set(r.Usage.ThoughtTokens, &u.ReasoningTokens, &u.HasReasoningTokens)
+	return u
 }
 
 // requestReadOnlyMode asks for a read-only session mode (ask, else plan): through a config option of
@@ -872,7 +922,7 @@ func (a *Adapter) openSession(ctx context.Context, bin, cwd string, stderrCap in
 // signature captured on stderr (an interactive prompt prints, then hangs) is the advisory signal and
 // names the fix, but never hides the timeout or cancellation behind it.
 func (a *Adapter) handshakeErr(stage string, ctx context.Context, stalled bool, stderr []byte, cause error) (modelcall.Signal, error) {
-	hint := clihint.First(string(stderr), "")
+	hint := clihint.First(string(stderr)+rpcDiagnostic(cause), "")
 	switch {
 	case ctx.Err() == context.Canceled:
 		return hint, context.Canceled
@@ -901,6 +951,7 @@ func orTimeout(sig modelcall.Signal) modelcall.Signal {
 // stderr is the agent's captured stderr, read after the agent was reaped.
 func (a *Adapter) failResult(ctx, parent context.Context, stderr []byte, prompt string, e error) (modelcall.Result, error) {
 	res := modelcall.Result{ExitCode: 1, Stderr: stderr}
+	diag := rpcDiagnostic(e) // before e is replaced: a late RPC error still says why
 	switch {
 	case ctx.Err() == context.DeadlineExceeded:
 		res.ExitCode = modelcall.ExitCodeTimeout
@@ -909,9 +960,25 @@ func (a *Adapter) failResult(ctx, parent context.Context, stderr []byte, prompt 
 		res.ExitCode = modelcall.ExitCodeCanceled
 		return res, context.Canceled
 	}
-	res.Signal = clihint.ForFailure(clihint.Failure{Stderr: string(stderr), Prompt: prompt, ExitCode: res.ExitCode,
+	res.Signal = clihint.ForFailure(clihint.Failure{Stderr: string(stderr) + diag, Prompt: prompt, ExitCode: res.ExitCode,
 		Adapter: a.Recipe.Name, TimedOut: ctx.Err() == context.DeadlineExceeded})
 	return res, e
+}
+
+// rpcDiagnostic returns the message and data of a JSON-RPC error the agent sent, prefixed with a
+// newline, or "" when err carries none. An agent reports a provider's refusal (a rate limit, a used-up
+// quota, an overloaded service) this way, so it is classified alongside stderr. It is the agent's own
+// error, not model output.
+func rpcDiagnostic(err error) string {
+	var re *rpcError
+	if !errors.As(err, &re) {
+		return ""
+	}
+	s := "\n" + re.Message
+	if len(re.Data) > 0 {
+		s += "\n" + string(re.Data)
+	}
+	return s
 }
 
 // Probe implements modelcall.Prober with a bounded ACP handshake through openSession, in a fresh empty

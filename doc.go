@@ -26,12 +26,22 @@
 // [StatusMismatch]. An executor that only accepted the selector yields [StatusAccepted] with no served
 // model; a model naming itself yields [StatusSelfReported]; any other report yields [StatusReported];
 // no usable evidence yields [StatusUnknown]. None of those ever fails a call. Effort is requested,
-// never verified.
+// never verified. Call.Fast is requested too, and refused before sending where the executor has no
+// way to carry it; Usage.Speed reports the speed that served the call only where the executor says.
+//
+// # Usage and finish reason
+//
+// Result.Usage holds only what the executor reported: each count and the cost has its own Has flag,
+// and an unreported field is never zero by assumption. Result.FinishReason says why the model stopped
+// (end_turn, length, refusal, ...) where the executor reports it, and is empty otherwise.
 //
 // # Errors
 //
 // A non-zero exit is not an error: it is reported in Result.ExitCode with a nil error, for the caller
-// to classify, and Result.Signal may carry a heuristic hint such as [SignalLoginRequired]. An error
+// to classify, and Result.Signal may carry a heuristic hint such as [SignalLoginRequired] or
+// [SignalRateLimited]. A refusal is always a non-zero exit with no Payload, even where the executor
+// itself exits 0; on the HTTP and ACP adapters so is any other turn that did not end normally, such
+// as an answer cut off at the token limit. An error
 // means the call could not be completed (refused before sending with [ExitCodeRefused], could not
 // start, timed out with [ExitCodeTimeout], cancelled with [ExitCodeCanceled]), or that proving
 // evidence violated the constraint: a [*MismatchError], which wraps [ErrMismatch] and comes with a

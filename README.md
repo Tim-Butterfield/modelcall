@@ -149,7 +149,7 @@ refuses a non-empty `Effort` before sending anything, rather than run without it
 |---|---|
 | `claude-code` | `--effort <effort>` |
 | `codex-cli` | `-c model_reasoning_effort=<effort>` |
-| `grok-cli` | `--reasoning-effort <effort>`; only `low`, `medium`, `high` or `xhigh`, anything else refused |
+| `grok-cli` | `--reasoning-effort <effort>`; only `low`, `medium`, `high` or `xhigh`, anything else refused. A model name ending in one of those levels (`grok-4.7-high`) is refused too, with a hint to pass the base id and the level as `Effort`. A high level can be slow: under a cursor.com sign-in, `grok-4.7` at `high` took about 19 minutes per call (grok 2.0.15), past the default 600-second timeout; set `Adapter.Timeout` for such calls |
 | `copilot-cli` | `--reasoning-effort <effort>`; only `none`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`, anything else refused |
 | `devin-cli` | rendered into the model slug (see below) |
 | `anthropic` | `{"output_config": {"effort": ...}}` |
@@ -159,11 +159,59 @@ refuses a non-empty `Effort` before sending anything, rather than run without it
 | `agy-cli` | refused: the reasoning tier is part of the model name (`Gemini 3.1 Pro (High)`) |
 | `gemini-cli`, `ollama`, ACP agents | refused: no effort setting |
 
+**Fast is requested too.** `Call.Fast` asks for the executor's faster serving mode, which usually
+costs more. It is passed in each executor's own form, and refused before anything is sent where there
+is none, as an unpassable effort is. `Usage.Speed` reports the speed that served the call where the
+executor says (`fast` or `standard`); elsewhere a Fast call is requested, not verified.
+
+| Adapter | Fast | Served speed reported |
+|---|---|---|
+| `claude-code` | `--settings {"fastMode":true}`: print mode keeps fast mode off unless the session opts in (claude 2.1.341) | yes, `usage.speed`; `standard` for a model without fast mode |
+| `codex-cli` | `-c service_tier="priority"`, the tier Codex's catalog names "Fast" for every model (codex 0.175.0); a model without it gets a warning and the tier is left out | no |
+| `anthropic` | `{"speed": "fast"}`; the API rejects it for a model without fast mode | yes, `usage.speed` |
+| `openai` | `{"service_tier": "priority"}`, OpenAI's fast mode | yes, from `service_tier`: `priority` is `fast`, and `default` (also what a downgraded request comes back as) is `standard` |
+| `OpenAICompatible` | refused unless you set the recipe's `FastFields` | from `service_tier` as for `openai`, if the server sends one |
+| `grok-cli`, `copilot-cli`, `devin-cli`, `agy-cli`, `gemini-cli`, `ollama`, `openrouter`, ACP agents | refused: no fast setting a request can carry (name a faster model instead, where the CLI offers one) | — |
+
+On every chat-completions recipe, `Usage.Speed` is read from a `service_tier` the response carries,
+Fast or not; a tier other than `priority`, `fast` or `default` (such as `flex`), or none, reports no
+speed.
+
 A non-zero exit is not an error: it is `Result.ExitCode` with a nil error, for you to classify.
-`Result.Signal` is an advisory, heuristic hint (`login_required`, `folder_trust`, `model_invalid`,
-`update_prompt`, `quota_exhausted`, `content_refused`, `timeout`); new values may appear. A timeout's error wraps
+`Result.Signal` is an advisory, heuristic hint; new values may appear. A timeout's error wraps
 `context.DeadlineExceeded` and a cancellation returns `context.Canceled`. A call that fails or is
 refused after validation still carries an `Identity` recording the request, with status `unknown`.
+
+The signals group by what an orchestrator does next:
+
+| Signal | Meaning | Typical response |
+|---|---|---|
+| `overloaded` | the provider is out of capacity (Anthropic's `overloaded_error` or 529, an HTTP 503, xAI's `Error: High Load`) | fall back to another executor now, or retry later |
+| `rate_limited` | a short-term request or token rate limit (an HTTP 429, a `rate_limit_error`, or a quota named per minute or per second, as Google reports its rate limits) | wait briefly, or fall back |
+| `quota_exhausted` | a usage window, plan quota or credit is used up (an HTTP 402, "usage limit reached", `insufficient_quota` or a spend limit, Claude's "Credit balance is too low" or "hit your weekly limit", or the gRPC status `resource_exhausted` with no rate-limit or capacity message) | fall back; this account will not succeed until it resets |
+| `context_too_long` | the prompt exceeds the model's context window | escalate to a model with a larger window, or shorten the prompt |
+| `content_refused` | the provider's service declined the content | another provider may or may not accept it; do not retry unchanged |
+| `login_required`, `folder_trust`, `model_invalid`, `update_prompt` | the executor's setup needs a person | stop and fix the setup |
+| `timeout` | the deadline fired and nothing else matched | retry with a longer `Adapter.Timeout`, or fall back |
+
+Each is recognized from the provider's own wording or status, never predicted. When several match,
+capacity outranks a quota, which outranks a rate limit (a 429 that says the quota is used up is a
+quota).
+
+`Result.FinishReason` says why the model stopped, where the executor reports it: `end_turn`, `length`
+(the output token limit), `turn_limit` (an agent's turn or request limit), `refusal`,
+`content_filter`, `cancelled`, or `other`; empty means not reported. It is set for failed calls too.
+A `refusal` is always a failed call: on every adapter it has exit code 1, no `Payload` and `Signal`
+`content_refused` (unless the output names a stronger signal), even where the CLI itself exits 0, as
+claude-code does.
+
+| Adapter | Finish reason source |
+|---|---|
+| `claude-code` | the envelope's `stop_reason` |
+| `grok-cli` | the envelope's `stopReason` |
+| `anthropic`, `openai`, `openrouter`, `OpenAICompatible` | `stop_reason` or the first choice's `finish_reason` |
+| ACP agents | the `session/prompt` response's `stopReason` |
+| `codex-cli`, `gemini-cli`, `devin-cli`, `ollama`, `copilot-cli`, `agy-cli` | none: their output in the recipe's format carries no stop reason |
 
 **JSON.** Only `Identity` (with its `Candidate` claims), `Usage` and the enums (`Match`, `Evidence`,
 `Status`) have a stable JSON form. An `Identity` is encode-only: decoding into one returns
@@ -176,7 +224,7 @@ yourself.
 | Adapter | Evidence source | Evidence | Notes |
 |---|---|---|---|
 | `claude-code` (shell) | the `modelUsage` object in `--output-format json` | proving | Echo-tested: a request for an alias came back naming the model of another family that served it, so the field is not our argument echoed. It may list auxiliary models beside the answering one, which yields `ambiguous` when the weights cannot settle it. The keys are the names the Anthropic API reported, so a request for an undated alias is satisfied by its dated snapshot (`claude-haiku-4-5-20251001`), and a request for a snapshot only by that snapshot. |
-| `grok-cli` (shell) | the `modelUsage` object in `--output-format json` | proving | Echo-tested: the CLI sends the requested id (`grok-4.7`) and the xAI API reports the model that served it (`grok-4.7-build`), so the field is not our argument echoed. The `-build` serving name is normalized to the base id it was requested as; a `-build` name cannot itself be requested, and a different model such as `grok-4.7-build-fast` keeps its name, so a substitution is a `mismatch`. The answer (`text`, or `result` when `text` is absent) is `Payload` only when the turn ended with `stopReason` `end_turn` and is not an error: grok can exit 0 with a cancelled turn. A third-party model id (Anthropic, Google, OpenAI) is served by that provider through grok, and the egress note says so; how grok names such a model in `modelUsage` is not yet echo-tested, so a name difference is a `mismatch`, never a match. |
+| `grok-cli` (shell) | the `modelUsage` object in `--output-format json` | proving / reported | Echo-tested under a grok.com sign-in: the CLI sends the requested id (`grok-4.7`) and the xAI API reports the model that served it (`grok-4.7-build`), so the field is not our argument echoed. Only a name with a `-build` segment is proving. The `-build` serving name is normalized to the base id it was requested as; a `-build` name cannot itself be requested, and a different model such as `grok-4.7-build-fast` keeps its name, so a substitution is a `mismatch`. Under a cursor.com sign-in (`grok models` says "You are logged in with cursor.com"), the call goes through Cursor-managed inference and the field names the requested id unchanged, so it is `reported`: it may repeat the request, and it never fails a call. The answer (`text`, or `result` when `text` is absent) is `Payload` only when the turn ended with `stopReason` `end_turn` and is not an error: grok can exit 0 with a cancelled turn. A third-party model id (Anthropic, Google, OpenAI) is served by that provider through grok, and the egress note says so; such a model's name has no `-build` segment, so it is `reported`. |
 | `anthropic` (httpapi) | the response's `model` field | proving | Echo-tested: a request for the alias `claude-haiku-4-5` came back as `claude-haiku-4-5-20251001`. Current models have no dated ids and come back as requested. |
 | `openai` (httpapi) | the response's `model` field | proving | Echo-tested: a request for `gpt-5.4-nano` came back as `gpt-5.4-nano-2026-03-17`. A router alias such as `chat-latest` comes back under its own name, so it cannot reveal which model served the call. |
 | `openrouter` (httpapi) | the response's `model` field | proving | A router such as `openrouter/auto` comes back naming the model it routed to. An alias id comes back as the alias, as requested, so it cannot reveal which snapshot behind the alias served the call. The upstream `provider` is recorded, never compared. A version written with dashes matches OpenRouter's dotted spelling; a dated slug or a `:variant` suffix is a different name under `MatchExact`. |
@@ -203,6 +251,34 @@ self-report; any other output, including an answer that merely has a `model` fie
 effort, is rendered into a slug (`claude-opus-4-8-medium`); the display name must begin with a known
 brand.
 
+## Usage and cost
+
+`Result.Usage` holds the token counts and cost the executor itself reported. Each count and the cost
+is meaningful only when its `Has` flag is set; an unset flag means not reported, never zero, and each
+field is reported or not on its own. Sum costs only over calls whose `HasCost` is set, and count the
+others separately. modelcall never computes a cost from token counts or prices.
+
+| Adapter | Cost | Input | Output | Cache read / write | Reasoning | Source |
+|---|---|---|---|---|---|---|
+| `claude-code` (shell) | yes | yes | yes | yes / yes | yes (in output) | `total_cost_usd` and `usage` in the `--output-format json` envelope; reasoning is `output_tokens_details.thinking_tokens`. The cost is Claude Code's own estimate at list price (`costBasis: "list"`); under a subscription sign-in no per-call charge follows from it. |
+| `grok-cli` (shell) | no | yes | yes | yes / yes | yes (in output) | The envelope's `usage`. |
+| `agy-cli` (shell) | no | yes | yes | yes / no | yes (in output) | The `usage` of the final stream-json `result` event; a call refused for quota reports zero. |
+| `copilot-cli` (shell) | no | no | yes | no | no | The sum of `outputTokens` over the `assistant.message` events of a run that reached its `result` event. Copilot counts premium requests and AI units, not dollars. |
+| ACP agents (acpagent) | no | yes | yes | when sent | when sent (not in output for gemini) | The `usage` of the `session/prompt` response, when the agent sends one (gemini 0.73.0 and copilot 1.0.124 do): `cachedReadTokens`, `cachedWriteTokens`, `thoughtTokens`. Their `usage_update` notifications report the context window only. |
+| `anthropic` (httpapi) | no | yes | yes | yes / yes | no | The response's `usage`. |
+| `openai`, `openrouter`, `OpenAICompatible` (httpapi) | when the server sends `usage.cost` (OpenRouter does) | yes | yes | when sent / when sent (OpenRouter) | when sent (in output) | The response's `usage`, with `prompt_tokens_details.cached_tokens` and `cache_write_tokens` and `completion_tokens_details.reasoning_tokens`. |
+| `codex-cli`, `gemini-cli`, `devin-cli`, `ollama` (shell) | no | no | no | no | no | Their plain-text output carries no split counts (Codex prints one combined "tokens used" figure on stderr). The recipes keep their output formats, because no format these CLIs offer reports a cost: `codex exec --json` and `gemini -o json` add token counts only (checked 2026-12-10), devin has no structured output, and `ollama run --verbose` prints local timing and counts. |
+
+Input tokens count the whole prompt the model processed, and `CacheReadTokens` and
+`CacheWriteTokens` are parts of it. When a CLI reports cache reads and cache writes separately from the
+uncached input (`claude-code`, `grok-cli`, `agy-cli`, and the `anthropic` HTTP adapter, whose Messages
+API does so), they are added to it, matching Chat Completions' `prompt_tokens`, which already includes
+cached tokens; every recorded grok envelope's sum equals its own `total_tokens`. `ReasoningTokens` is
+part of `OutputTokens` where the table says "in output". ACP counts are taken as the agent reports
+them, because agents differ on whether cached and reasoning tokens are inside them: gemini 0.73.0
+reported 40 `thoughtTokens` outside its 2 `outputTokens`. Usage is kept for a failed, refused or
+interrupted call when its output carries it, because such a call may still have been billed.
+
 ## Authority boundaries
 
 **modelcall does not sandbox or confine the process it starts.** A spawned CLI or ACP agent runs as
@@ -211,7 +287,7 @@ the library does and does not control:
 
 | | |
 |---|---|
-| **Enforced by modelcall** | A fresh private temporary `WorkDir` per call when you supply none, removed afterwards — never your current directory. Refusal before anything is sent: an invalid `Call`, a selector a recipe cannot render, a prompt beginning with `-` on a recipe that passes the prompt in argv, a missing binary or API key, an empty model on HTTP or `ollama`, a keyless HTTP recipe whose base URL is not loopback, an API key that would travel over plain `http://` to a non-loopback address, an effort the adapter has no way to pass (see the effort table above), an ACP model the agent does not offer or a base name that matches several offered variants. An HTTP redirect is followed only to the same host, and only where the request could have been sent directly; any other is refused. An API key reflected back in a response body, error or debug output is replaced with `[redacted]`. A per-call timeout and context cancellation: the CLI or ACP agent runs in its own process group on Unix, which is signalled on timeout or cancellation (SIGTERM), and is force-killed after a short grace period; descendants are reached only on a best-effort basis, and on Windows only the direct child is killed. Captured CLI output streams and HTTP response bodies are capped at 32 MiB each. The prompt kept out of argv by every built-in recipe, so it is not limited by the OS argument size or visible in the process list: on standard input (`agy-cli` as one stream-json message), and for `devin-cli`, whose print mode does not read standard input, in a temporary file passed as `--prompt-file` and removed when the call returns (a removal that fails is reported in `Result.Stderr`). The file is owner-only (0600 in a 0700 directory) on Unix; on Windows it inherits the access list of the user's temporary directory, which by default only that user can read. The identity judgement. OpenRouter attribution headers are sent only by a recipe that declares them, never to an `OpenAICompatible` endpoint. The ACP client advertises no filesystem or terminal capability and cancels every permission request the agent sends it — which protects only tools the agent asks about (see below). |
+| **Enforced by modelcall** | A fresh private temporary `WorkDir` per call when you supply none, removed afterwards — never your current directory. Refusal before anything is sent: an invalid `Call`, a selector a recipe cannot render, a prompt beginning with `-` on a recipe that passes the prompt in argv, a missing binary or API key, an empty model on HTTP or `ollama`, a keyless HTTP recipe whose base URL is not loopback, an API key that would travel over plain `http://` to a non-loopback address, an effort or a fast mode the adapter has no way to pass (see the effort and fast tables above), an ACP model the agent does not offer or a base name that matches several offered variants. An HTTP redirect is followed only to the same host, and only where the request could have been sent directly; any other is refused. An API key reflected back in a response body, error or debug output is replaced with `[redacted]`. A per-call timeout and context cancellation: the CLI or ACP agent runs in its own process group on Unix, which is signalled on timeout or cancellation (SIGTERM), and is force-killed after a short grace period; descendants are reached only on a best-effort basis, and on Windows only the direct child is killed. Captured CLI output streams and HTTP response bodies are capped at 32 MiB each. The prompt kept out of argv by every built-in recipe, so it is not limited by the OS argument size or visible in the process list: on standard input (`agy-cli` as one stream-json message), and for `devin-cli`, whose print mode does not read standard input, in a temporary file passed as `--prompt-file` and removed when the call returns (a removal that fails is reported in `Result.Stderr`). The file is owner-only (0600 in a 0700 directory) on Unix; on Windows it inherits the access list of the user's temporary directory, which by default only that user can read. For `grok-cli`, an empty temporary home directory for each call, probe and model listing (0700 on Unix; on Windows the temporary directory's access list), removed when it returns, with a removal that fails reported in `Result.Stderr`, the probe's detail or the listing's error (see Imported allow-rules below). The identity judgement. OpenRouter attribution headers are sent only by a recipe that declares them, never to an `OpenAICompatible` endpoint. The ACP client advertises no filesystem or terminal capability and cancels every permission request the agent sends it — which protects only tools the agent asks about (see below). |
 | **Requested from the executor, not verified** | Read-only, plan and sandbox modes, tool allowlists and tool-deny flags, per recipe (for example `claude --permission-mode plan --disallowedTools ...`, `codex exec -s read-only`, `gemini --approval-mode plan`, `grok --tools read,grep,glob --permission-mode dontAsk`, `copilot --available-tools view,grep,glob`, an ACP `ask` or `plan` session mode); `agy-cli` and `devin-cli` have none. The model selection. The reasoning effort. |
 | **Depends on configuration outside modelcall** | The CLI's own configuration files, hooks, MCP servers and allow/deny lists; its authentication; network egress; any OS-level sandbox. |
 
@@ -222,12 +298,31 @@ under `--permission-mode dontAsk`. The `grok-cli` recipe therefore passes the bu
 `--tools read,grep,glob`, which removes the shell, write and edit tools so no imported rule can fire;
 measured with and without it, only the allowlist kept the files intact. The allowlist does not
 remove MCP tools, and grok also loads MCP servers and hooks from Claude Code's and Cursor's
-configuration, so the recipe turns that loading off (`GROK_CLAUDE_MCPS_ENABLED`,
+settings files, so the recipe turns that loading off (`GROK_CLAUDE_MCPS_ENABLED`,
 `GROK_CLAUDE_HOOKS_ENABLED`, `GROK_CURSOR_MCPS_ENABLED`, `GROK_CURSOR_HOOKS_ENABLED` set to `false`).
-It also forces cross-session memory off (`--no-memory` and `GROK_MEMORY=0`) and keeps a call from
-updating the CLI or applying remote experiments (`GROK_DISABLE_AUTOUPDATER=1`,
-`GROK_DISABLE_EXPERIMENTS=1`). MCP servers and hooks from grok's own configuration and installed
-grok plugins still load: under `--permission-mode dontAsk` their MCP tools run only if one of your
+Those switches do not cover Claude Code plugins: grok 2.0.15 still loaded the plugins enabled in
+`~/.claude/settings.json`, with their hooks and MCP servers, and a headless `grok -p` counts the
+folder as trusted for your own hooks, so a plugin's hook commands ran in every call, outside the
+tool allowlist, and a `UserPromptSubmit` hook received the prompt. No grok flag or variable turns
+plugins off, so the recipe runs grok with an empty home: `HOME` (and `USERPROFILE` on Windows) is a
+fresh private temporary directory, removed when the call, probe or model listing returns, and
+`GROK_HOME` points at your real `~/.grok` unless you set a non-empty `GROK_HOME` yourself, in the
+environment or the recipe's `Env` (an empty one counts as unset, since grok would then look under the
+empty home and lose its sign-in). Under it grok finds no Claude
+Code plugins, hooks or MCP servers, no `~/.claude/Claude.md` (which it would send to the model as
+instructions), no Claude skills or settings.json allow-rules, nothing of Cursor's, and nothing else it
+or a tool would find through your home directory, such as git's global configuration or credential
+helpers. Your grok sign-in, grok's own configuration and its folder-trust store stay in `GROK_HOME`
+and still apply, and a project folder that needs trust stays untrusted. Measured on macOS with grok
+2.0.15. An empty folder can report itself trusted under the empty home: grok asks for folder trust
+while you have hooks of your own, and the empty home has none, so a folder with nothing to gate is
+not held back; that is not trust granted by the empty home. On Windows (grok 2.0.15,
+arm64) grok finds the user's settings through `USERPROFILE`, not `HOME`: the empty `USERPROFILE`
+removed a user hook and 14 skills found in the profile, an empty `HOME` alone removed nothing, and the
+sign-in kept working. The recipe also forces cross-session memory off (`--no-memory` and `GROK_MEMORY=0`) and
+keeps a call from updating the CLI or applying remote experiments (`GROK_DISABLE_AUTOUPDATER=1`,
+`GROK_DISABLE_EXPERIMENTS=1`). MCP servers, hooks and plugins from grok's own configuration in
+`GROK_HOME` still load: under `--permission-mode dontAsk` their MCP tools run only if one of your
 allow rules pre-approves them, and their hooks run as configured. The
 flags carry what read-only depends on, because grok refuses a flag it does not know and the call then
 fails; the variables are defense in depth, which a grok version that does not know them ignores.
@@ -263,14 +358,21 @@ models.
 
 `httpapi.Anthropic()` speaks Anthropic's Messages API: the key in `ANTHROPIC_API_KEY` (sent as
 `x-api-key`), `anthropic-version` `2026-10-21`, `max_tokens` 16000, the effort sent as
-`{"output_config": {"effort": ...}}`, and the answer taken from the response's text blocks.
-`httpapi.OpenAI()` uses OpenAI's chat completions: the key in `OPENAI_API_KEY` and the effort sent as
-`reasoning_effort`. Both list models for their probe, and both take `response.model` as proving
-evidence.
+`{"output_config": {"effort": ...}}`, a Fast call sent with `{"speed": "fast"}`, and the answer taken
+from the response's text blocks. `httpapi.OpenAI()` uses OpenAI's chat completions: the key in
+`OPENAI_API_KEY`, the effort sent as `reasoning_effort`, and a Fast call sent with
+`{"service_tier": "priority"}`. Both list models for their probe, and both take `response.model` as
+proving evidence. A recipe's `FastFields` are the request fields a Fast call adds; a recipe without
+them refuses a Fast call.
 
 On every protocol, a response whose turn did not end normally (cut off at the output token limit,
-refused, filtered) is a failed call with exit code 1: its text stays in `Stdout` but is not the
-`Payload`, and a refusal sets `Signal` to `content_refused`.
+refused, filtered, cancelled, stopped at a turn limit, or paused for a tool call or a continuation) is
+a failed call with exit code 1; a stop reason no provider is recorded sending is not treated as a
+failure: its text stays in `Stdout` but is not the
+`Payload`, `FinishReason` says why, and a refusal sets `Signal` to `content_refused`. The HTTP status
+is classified too (401 and 403 `login_required`, 402 `quota_exhausted`, 429 `rate_limited`, 503 and
+529 `overloaded`) and ranked with the error's message, type and code by the same precedence. A failed
+response keeps the `Usage` and `FinishReason` it reported.
 
 **Keys and transport.** Each preset names a standard variable (`ANTHROPIC_API_KEY`,
 `OPENAI_API_KEY`, `OPENROUTER_API_KEY`), and the key is read from it on every call. To read another

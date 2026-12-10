@@ -28,6 +28,8 @@ type Response struct {
 	Payload  []byte           // copied to Result.Payload
 	Usage    modelcall.Usage  // copied to Result.Usage
 	Signal   modelcall.Signal // copied to Result.Signal
+	// FinishReason is copied to Result.FinishReason.
+	FinishReason modelcall.FinishReason
 	// Observation is the identity evidence handed to modelcall.Finish.
 	Observation modelcall.Observation
 }
@@ -71,7 +73,7 @@ func (a *Adapter) Invoke(ctx context.Context, c modelcall.Call) (modelcall.Resul
 	}
 	res := modelcall.Result{
 		Stdout: resp.Stdout, Stderr: resp.Stderr, ExitCode: resp.ExitCode, Payload: resp.Payload,
-		Usage: resp.Usage, Signal: resp.Signal,
+		Usage: resp.Usage, Signal: resp.Signal, FinishReason: resp.FinishReason,
 	}
 	if err != nil {
 		return res, err // every field of the response is kept; no identity is judged

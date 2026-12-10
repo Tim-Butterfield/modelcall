@@ -81,7 +81,14 @@ var ErrIdentityDecode = errors.New("modelcall: an Identity is encode-only: only 
 func (id *Identity) UnmarshalJSON([]byte) error { return ErrIdentityDecode }
 
 // Usage is the token and cost accounting an executor reported. A zero count whose Has flag is false
-// means unknown, not zero.
+// means unknown, not zero, and each field is reported or not on its own: an executor may report
+// tokens but no cost, or input but no output. Never read a missing cost as free.
+//
+// Where the relationship is known (the shell and HTTP adapters), InputTokens is the whole prompt the
+// model processed, including any cache reads and writes, which CacheReadTokens and CacheWriteTokens
+// break out. ACP agents' counts are kept exactly as the agent reports them, because agents differ on
+// whether cached and reasoning tokens are inside their totals. ReasoningTokens are the tokens spent
+// reasoning; whether OutputTokens includes them varies by executor (see the README's usage table).
 type Usage struct {
 	InputTokens     int64   `json:"inputTokens"`     // prompt tokens; meaningful only when HasInputTokens
 	OutputTokens    int64   `json:"outputTokens"`    // completion tokens; meaningful only when HasOutputTokens
@@ -89,11 +96,55 @@ type Usage struct {
 	HasInputTokens  bool    `json:"hasInputTokens"`  // the executor reported InputTokens
 	HasOutputTokens bool    `json:"hasOutputTokens"` // the executor reported OutputTokens
 	HasCost         bool    `json:"hasCost"`         // the executor reported CostUSD
+
+	CacheReadTokens     int64 `json:"cacheReadTokens"`     // input tokens read from the prompt cache; meaningful only when HasCacheReadTokens
+	CacheWriteTokens    int64 `json:"cacheWriteTokens"`    // input tokens written to the prompt cache; meaningful only when HasCacheWriteTokens
+	ReasoningTokens     int64 `json:"reasoningTokens"`     // tokens spent reasoning; meaningful only when HasReasoningTokens
+	HasCacheReadTokens  bool  `json:"hasCacheReadTokens"`  // the executor reported CacheReadTokens
+	HasCacheWriteTokens bool  `json:"hasCacheWriteTokens"` // the executor reported CacheWriteTokens
+	HasReasoningTokens  bool  `json:"hasReasoningTokens"`  // the executor reported ReasoningTokens
+
+	// Speed is the serving speed the executor reported for the call: "fast" or "standard". Empty
+	// means it reported none, which is the only way to tell whether Call.Fast was honoured.
+	Speed string `json:"speed,omitempty"`
 }
+
+// FinishReason says why the model stopped, normalized across executors. Empty means the executor did
+// not report a reason. New values may appear, so consumers must tolerate values they do not recognize.
+type FinishReason string
+
+// Recognized finish reasons.
+const (
+	// FinishEndTurn means the model ended its answer normally.
+	FinishEndTurn FinishReason = "end_turn"
+	// FinishLength means the answer was cut off at the output token limit.
+	FinishLength FinishReason = "length"
+	// FinishTurnLimit means an agent stopped at its limit on turns or model requests.
+	FinishTurnLimit FinishReason = "turn_limit"
+	// FinishRefusal means the model declined the request. A refusal is always a failed call (exit
+	// code 1, no Payload, SignalContentRefused unless the output names a stronger signal), even where
+	// the CLI exits 0.
+	FinishRefusal FinishReason = "refusal"
+	// FinishContentFilter means the service filtered the answer.
+	FinishContentFilter FinishReason = "content_filter"
+	// FinishCanceled means the turn was cancelled before it ended.
+	FinishCanceled FinishReason = "cancelled"
+	// FinishOther means the executor reported a reason none of the others describe, such as a pause
+	// for a tool call.
+	FinishOther FinishReason = "other"
+)
 
 // Signal is an advisory, heuristic classification of why a call failed, such as a missing login. It is
 // derived from the executor's own output and may be empty. New values may appear, so consumers must
 // tolerate values they do not recognize.
+//
+// The signals fall into groups an orchestrator can act on. The provider is unavailable to this
+// account for now, so another executor may succeed: SignalRateLimited (soon), SignalOverloaded (now
+// or soon) and SignalQuotaExhausted (not until the window resets). The request itself needs something
+// more: SignalContextTooLong (a model with a larger context window, or a shorter prompt) and
+// SignalContentRefused (the content was declined, which another provider may or may not accept). The
+// executor needs a person to fix its setup: SignalLoginRequired, SignalFolderTrust, SignalModelInvalid
+// and SignalUpdatePrompt. SignalTimeout says only that the deadline fired.
 type Signal string
 
 // Recognized signals.
@@ -106,11 +157,21 @@ const (
 	SignalModelInvalid Signal = "model_invalid"
 	// SignalUpdatePrompt means the executor wants to update and may block on it.
 	SignalUpdatePrompt Signal = "update_prompt"
-	// SignalQuotaExhausted means the provider refused on a rate limit, usage window or exhausted credit.
+	// SignalQuotaExhausted means the provider refused because a usage window, plan quota or credit is
+	// used up; the same account is unlikely to succeed until it resets.
 	SignalQuotaExhausted Signal = "quota_exhausted"
+	// SignalRateLimited means the provider refused on a short-term request or token rate limit (an
+	// HTTP 429 or the provider's rate-limit error); the same executor may succeed after a short wait.
+	SignalRateLimited Signal = "rate_limited"
+	// SignalOverloaded means the provider refused for lack of capacity (Anthropic's overloaded_error
+	// or 529, xAI's "Error: High Load", an HTTP 503); it is not about this account.
+	SignalOverloaded Signal = "overloaded"
+	// SignalContextTooLong means the prompt is longer than the model's context window.
+	SignalContextTooLong Signal = "context_too_long"
 	// SignalContentRefused means the provider's service declined the request's content (for example xAI's
-	// `permission-denied: I'm sorry, I can't help with that request`). It is not an authentication
-	// failure, though it may arrive with an HTTP 403.
+	// `permission-denied: I'm sorry, I can't help with that request`), or the model ended its turn with
+	// a refusal (FinishRefusal, or a service's content filter). It is not an authentication failure,
+	// though it may arrive with an HTTP 403.
 	SignalContentRefused Signal = "content_refused"
 	// SignalTimeout means the call was killed by its watchdog and the output matched nothing else.
 	SignalTimeout Signal = "timeout"
@@ -160,6 +221,9 @@ type Result struct {
 	// Signal classifies a failed call (non-zero exit, timeout, refusal) when the built-in adapters can
 	// tell; it is empty otherwise.
 	Signal Signal
+	// FinishReason is why the model stopped, when the executor reported it; empty otherwise. It is set
+	// for failed calls too, such as an answer cut off at the token limit.
+	FinishReason FinishReason
 }
 
 // ErrMismatch is wrapped by every *MismatchError.

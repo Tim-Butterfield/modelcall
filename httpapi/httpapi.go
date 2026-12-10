@@ -47,6 +47,7 @@ import (
 
 	"github.com/Tim-Butterfield/modelcall"
 	"github.com/Tim-Butterfield/modelcall/internal/clihint"
+	"github.com/Tim-Butterfield/modelcall/internal/finish"
 	"github.com/Tim-Butterfield/modelcall/internal/proc"
 )
 
@@ -105,6 +106,11 @@ type Recipe struct {
 	// no effort: a call with a non-empty Effort is refused before anything is sent, rather than sent
 	// without it.
 	EffortParam string
+	// FastFields are the top-level request fields that carry Call.Fast, such as {"speed": "fast"}
+	// (Anthropic) or {"service_tier": "priority"} (OpenAI); they are sent only with a Fast call and
+	// take precedence over Fields. Empty means the server has no fast mode: a Fast call is refused
+	// before anything is sent, rather than sent at normal speed.
+	FastFields map[string]any
 	// Attribution is the default app attribution an adapter built with New sends with chat-completions
 	// requests; the zero value means none. Only a recipe that declares one sends attribution at all
 	// (see WithAttribution).
@@ -422,7 +428,10 @@ func (a *Adapter) Probe(ctx context.Context) modelcall.ProbeResult {
 		return modelcall.ProbeResult{OK: false, Stage: stage, Detail: redactString(fmt.Sprintf("probe of %s failed: %v", target, err), key)}
 	}
 	if status != http.StatusOK {
-		return modelcall.ProbeResult{OK: false, Stage: stage, Signal: signalFor(status), Detail: redactString(fmt.Sprintf("probe of %s failed: HTTP %d: %s", target, status, errorMessage(body)), key)}
+		detail := redactString(fmt.Sprintf("probe of %s failed: HTTP %d: %s", target, status, errorMessage(body)), key)
+		// Classified as a call's failure is: the status ranked with the error's message, type and code.
+		sig := clihint.Stronger(clihint.ForFailure(clihint.Failure{Stderr: detail, ExitCode: 1, Adapter: a.Recipe.Name}), signalFor(status))
+		return modelcall.ProbeResult{OK: false, Stage: stage, Signal: sig, Detail: detail}
 	}
 	if a.Recipe.KeyEnv == "" {
 		return modelcall.ProbeResult{OK: true, Stage: stage, Detail: fmt.Sprintf("probe ok: %s answered", target)}
@@ -513,6 +522,11 @@ func (a *Adapter) requestBody(c modelcall.Call) map[string]any {
 	for k, v := range a.Recipe.Fields {
 		body[k] = v
 	}
+	if c.Fast {
+		for k, v := range a.Recipe.FastFields {
+			body[k] = v
+		}
+	}
 	body["model"] = c.Model
 	body["messages"] = []map[string]string{{"role": "user", "content": c.Prompt}}
 	if c.Effort != "" && a.Recipe.EffortParam != "" {
@@ -550,7 +564,29 @@ type answer struct {
 
 type apiError struct {
 	Message string `json:"message"`
+	Type    string `json:"type"`
 	Code    any    `json:"code"`
+}
+
+// describe renders the error's message with its type and code quoted, as the error object carries
+// them, so the classifier sees an identifier such as "overloaded_error" or "context_length_exceeded"
+// even when the message does not repeat it.
+func (e *apiError) describe() string {
+	msg := e.Message
+	var ids []string
+	if t := strings.TrimSpace(e.Type); t != "" {
+		ids = append(ids, fmt.Sprintf("type %q", t))
+	}
+	if n := statusCode(e.Code); n != 0 {
+		// A numeric code is the upstream status, which the classifier ranks like the HTTP status.
+		ids = append(ids, fmt.Sprintf("code %d", n))
+	} else if c, ok := e.Code.(string); ok && strings.TrimSpace(c) != "" {
+		ids = append(ids, fmt.Sprintf("code %q", strings.TrimSpace(c)))
+	}
+	if len(ids) > 0 {
+		msg += " (" + strings.Join(ids, ", ") + ")"
+	}
+	return strings.TrimSpace(msg)
 }
 
 // decode reads a response body in the recipe's protocol.
@@ -564,18 +600,26 @@ func (a *Adapter) decode(body []byte) (answer, error) {
 // decodeChatCompletions reads a chat-completions response: the first choice is the answer.
 func decodeChatCompletions(body []byte) (answer, error) {
 	var r struct {
-		Model    string `json:"model"`
-		Provider string `json:"provider"`
-		Choices  []struct {
+		Model       string `json:"model"`
+		Provider    string `json:"provider"`
+		ServiceTier string `json:"service_tier"`
+		Choices     []struct {
 			FinishReason string `json:"finish_reason"`
 			Message      struct {
 				Content *string `json:"content"`
 			} `json:"message"`
 		} `json:"choices"`
 		Usage *struct {
-			PromptTokens     *int64   `json:"prompt_tokens"`
-			CompletionTokens *int64   `json:"completion_tokens"`
-			Cost             *float64 `json:"cost"`
+			PromptTokens        *int64   `json:"prompt_tokens"`
+			CompletionTokens    *int64   `json:"completion_tokens"`
+			Cost                *float64 `json:"cost"`
+			PromptTokensDetails *struct {
+				CachedTokens     *int64 `json:"cached_tokens"`
+				CacheWriteTokens *int64 `json:"cache_write_tokens"` // OpenRouter
+			} `json:"prompt_tokens_details"`
+			CompletionTokensDetails *struct {
+				ReasoningTokens *int64 `json:"reasoning_tokens"`
+			} `json:"completion_tokens_details"`
 		} `json:"usage"`
 		Error *apiError `json:"error"`
 	}
@@ -587,9 +631,35 @@ func decodeChatCompletions(body []byte) (answer, error) {
 		ans.text, ans.finish = r.Choices[0].Message.Content, r.Choices[0].FinishReason
 	}
 	if u := r.Usage; u != nil {
+		// prompt_tokens already includes cached_tokens; completion_tokens includes reasoning_tokens.
 		ans.usage = usageFrom(u.PromptTokens, u.CompletionTokens, u.Cost)
+		if d := u.PromptTokensDetails; d != nil {
+			if d.CachedTokens != nil {
+				ans.usage.CacheReadTokens, ans.usage.HasCacheReadTokens = *d.CachedTokens, true
+			}
+			if d.CacheWriteTokens != nil {
+				ans.usage.CacheWriteTokens, ans.usage.HasCacheWriteTokens = *d.CacheWriteTokens, true
+			}
+		}
+		if d := u.CompletionTokensDetails; d != nil && d.ReasoningTokens != nil {
+			ans.usage.ReasoningTokens, ans.usage.HasReasoningTokens = *d.ReasoningTokens, true
+		}
 	}
+	ans.usage.Speed = tierSpeed(r.ServiceTier)
 	return ans, nil
+}
+
+// tierSpeed reads the service_tier a chat-completions response reports as a speed: "priority" (and
+// its alias "fast") is OpenAI's fast mode, and "default" is normal speed. Any other tier, such as the
+// slower "flex", and a missing one, report no speed.
+func tierSpeed(tier string) string {
+	switch strings.ToLower(strings.TrimSpace(tier)) {
+	case "priority", "fast":
+		return "fast"
+	case "default":
+		return "standard"
+	}
+	return ""
 }
 
 // decodeMessages reads an Anthropic Messages response: the answer is its text blocks joined; thinking
@@ -605,7 +675,10 @@ func decodeMessages(body []byte) (answer, error) {
 		} `json:"content"`
 		Usage *struct {
 			InputTokens  *int64 `json:"input_tokens"`
+			CacheWrite   *int64 `json:"cache_creation_input_tokens"`
+			CacheRead    *int64 `json:"cache_read_input_tokens"`
 			OutputTokens *int64 `json:"output_tokens"`
+			Speed        string `json:"speed"`
 		} `json:"usage"`
 		Error *struct {
 			Type    string `json:"type"`
@@ -617,7 +690,7 @@ func decodeMessages(body []byte) (answer, error) {
 	}
 	ans := answer{model: r.Model, finish: r.StopReason}
 	if r.Error != nil {
-		ans.err = &apiError{Message: r.Error.Message, Code: r.Error.Type}
+		ans.err = &apiError{Message: r.Error.Message, Type: r.Error.Type}
 	}
 	var text strings.Builder
 	found := false
@@ -632,7 +705,28 @@ func decodeMessages(body []byte) (answer, error) {
 		ans.text = &s
 	}
 	if u := r.Usage; u != nil {
-		ans.usage = usageFrom(u.InputTokens, u.OutputTokens, nil)
+		// input_tokens excludes the cache; the prompt the model processed adds cache writes and reads,
+		// matching Chat Completions' prompt_tokens, which already includes cached tokens.
+		in := u.InputTokens
+		if in != nil {
+			n := *in
+			for _, c := range []*int64{u.CacheWrite, u.CacheRead} {
+				if c != nil {
+					n += *c
+				}
+			}
+			in = &n
+		}
+		ans.usage = usageFrom(in, u.OutputTokens, nil)
+		if u.CacheRead != nil {
+			ans.usage.CacheReadTokens, ans.usage.HasCacheReadTokens = *u.CacheRead, true
+		}
+		if u.CacheWrite != nil {
+			ans.usage.CacheWriteTokens, ans.usage.HasCacheWriteTokens = *u.CacheWrite, true
+		}
+		// usage.speed is "fast" or "standard", the speed that served the call; anything else is not
+		// kept, since a string the service sent could carry a reflected key the redaction never sees.
+		ans.usage.Speed = finish.Speed(u.Speed)
 	}
 	return ans, nil
 }
@@ -695,6 +789,9 @@ func (a *Adapter) Invoke(ctx context.Context, c modelcall.Call) (res modelcall.R
 	}
 	if c.Effort != "" && a.Recipe.EffortParam == "" {
 		return refuse(modelcall.ExitCodeRefused, "", fmt.Errorf("%s: refusing to call: effort %q was requested but this recipe has no EffortParam, so the server would never receive it", a.Recipe.Name, c.Effort))
+	}
+	if c.Fast && len(a.Recipe.FastFields) == 0 {
+		return refuse(modelcall.ExitCodeRefused, "", fmt.Errorf("%s: refusing to call: fast mode was requested but this recipe has no FastFields, so the call would run at normal speed", a.Recipe.Name))
 	}
 	if why := a.keylessRefusal(); why != "" {
 		return refuse(modelcall.ExitCodeRefused, "", fmt.Errorf("%s: refusing to call: %s", a.Recipe.Name, why))
@@ -768,6 +865,12 @@ func (a *Adapter) Invoke(ctx context.Context, c modelcall.Call) (res modelcall.R
 	// The identity fields reach the Identity, a MismatchError and the debug output, none of which the
 	// deferred byte redaction covers, so a key the service reflected there is removed here.
 	ans.model, ans.provider = redactString(ans.model, key), redactString(ans.provider, key)
+	if perr == nil {
+		// Kept for every decoded response, including an error: a failed call may still have been billed,
+		// and its stop reason says why it failed.
+		res.Usage = ans.usage
+		res.FinishReason = finish.Reason(ans.finish)
+	}
 	switch {
 	case status != http.StatusOK:
 		res.ExitCode = 1
@@ -784,7 +887,7 @@ func (a *Adapter) Invoke(ctx context.Context, c modelcall.Call) (res modelcall.R
 	case ans.err != nil:
 		// Some upstream failures arrive with status 200 and an error object.
 		res.ExitCode = 1
-		res.Stderr = []byte(fmt.Sprintf("%s: service error %v: %s", a.Recipe.Name, ans.err.Code, ans.err.Message))
+		res.Stderr = []byte(fmt.Sprintf("%s: service error %v: %s", a.Recipe.Name, ans.err.Code, ans.err.describe()))
 		// The object's numeric code is the upstream status; the HTTP 200 says nothing about the failure.
 		if code := statusCode(ans.err.Code); code != 0 {
 			return a.finish(c, res, code, nil)
@@ -792,7 +895,6 @@ func (a *Adapter) Invoke(ctx context.Context, c modelcall.Call) (res modelcall.R
 		return a.finish(c, res, status, nil)
 	}
 
-	res.Usage = ans.usage
 	res.Stderr = []byte(servedLine(ans))
 	// A turn that did not end normally (cut off at the token limit, refused, filtered) is a failed
 	// call: any text is partial, so it is kept in Stdout but is not the Payload.
@@ -800,9 +902,7 @@ func (a *Adapter) Invoke(ctx context.Context, c modelcall.Call) (res modelcall.R
 		res.ExitCode = 1
 		res.Stderr = fmt.Appendf(res.Stderr, "%s: %s (stop reason %q)\n", a.Recipe.Name, why, ans.finish)
 		out, ferr := a.finish(c, res, status, &ans)
-		if sig != "" {
-			out.Signal = sig
-		}
+		out.Signal = clihint.Stronger(out.Signal, sig)
 		return out, ferr
 	}
 	if ans.text == nil || strings.TrimSpace(*ans.text) == "" {
@@ -816,13 +916,26 @@ func (a *Adapter) Invoke(ctx context.Context, c modelcall.Call) (res modelcall.R
 
 // stopFailure says why a response's stop reason makes the call a failure, with the signal to report,
 // or "" for a normal end of turn.
-func (a *Adapter) stopFailure(finish string) (string, modelcall.Signal) {
-	switch finish {
-	case "length", "max_tokens":
+// It reads the normalized reason, so a spelling that FinishReason reports as a failure is one here.
+func (a *Adapter) stopFailure(raw string) (string, modelcall.Signal) {
+	switch finish.Reason(raw) {
+	case modelcall.FinishLength:
 		return "the answer was cut off at the output token limit", ""
-	case "content_filter":
+	case modelcall.FinishCanceled:
+		return "the turn was cancelled", ""
+	case modelcall.FinishTurnLimit:
+		return "the turn hit its request limit", ""
+	case modelcall.FinishOther:
+		// A turn paused for tools (modelcall sends none) or for continuation is unfinished. Any other
+		// spelling a compatible server invents is left as success, so an unknown word never fails an
+		// answered call.
+		switch strings.ToLower(strings.TrimSpace(raw)) {
+		case "tool_use", "tool_calls", "function_call", "pause_turn":
+			return "the turn stopped unfinished, waiting for a tool or a continuation", ""
+		}
+	case modelcall.FinishContentFilter:
 		return "the service filtered the answer", modelcall.SignalContentRefused
-	case "refusal":
+	case modelcall.FinishRefusal:
 		return "the model declined the request", modelcall.SignalContentRefused
 	}
 	return "", ""
@@ -838,9 +951,9 @@ func (a *Adapter) finish(c modelcall.Call, res modelcall.Result, status int, ans
 			Stderr: string(res.Stderr), Stdout: string(res.Stdout), Prompt: c.Prompt,
 			ExitCode: res.ExitCode, Adapter: a.Recipe.Name,
 		})
-		if res.Signal == "" {
-			res.Signal = signalFor(status)
-		}
+		// The status and the text are ranked together, so a 503 whose message mentions a quota is
+		// still capacity, and a 429 whose message says the quota is used up is a quota.
+		res.Signal = clihint.Stronger(res.Signal, signalFor(status))
 	}
 	obs := modelcall.Observation{Invoked: c.Model, Evidence: a.Recipe.Evidence, Source: a.Recipe.Source, Resolves: a.Recipe.Resolves}
 	if ans != nil {
@@ -872,11 +985,16 @@ func isTimeout(err error) bool {
 func servedLine(ans answer) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "served: model=%q provider=%q", ans.model, ans.provider)
-	if u := ans.usage; u.HasInputTokens || u.HasOutputTokens || u.HasCost {
-		fmt.Fprintf(&b, " prompt_tokens=%d completion_tokens=%d", u.InputTokens, u.OutputTokens)
-		if u.HasCost {
-			fmt.Fprintf(&b, " cost=%g", u.CostUSD)
-		}
+	// Only the counts the service reported are printed: a missing one is unknown, not zero.
+	u := ans.usage
+	if u.HasInputTokens {
+		fmt.Fprintf(&b, " prompt_tokens=%d", u.InputTokens)
+	}
+	if u.HasOutputTokens {
+		fmt.Fprintf(&b, " completion_tokens=%d", u.OutputTokens)
+	}
+	if u.HasCost {
+		fmt.Fprintf(&b, " cost=%g", u.CostUSD)
 	}
 	b.WriteString("\n")
 	return b.String()
@@ -951,8 +1069,8 @@ func errorMessage(body []byte) string {
 	var e struct {
 		Error *apiError `json:"error"`
 	}
-	if json.Unmarshal(body, &e) == nil && e.Error != nil && e.Error.Message != "" {
-		return e.Error.Message
+	if json.Unmarshal(body, &e) == nil && e.Error != nil && (e.Error.Message != "" || e.Error.Type != "") {
+		return e.Error.describe()
 	}
 	s := strings.TrimSpace(string(body))
 	if len(s) > 300 {
@@ -994,8 +1112,12 @@ func signalFor(status int) modelcall.Signal {
 	switch status {
 	case http.StatusUnauthorized, http.StatusForbidden:
 		return modelcall.SignalLoginRequired
-	case http.StatusPaymentRequired, http.StatusTooManyRequests:
+	case http.StatusPaymentRequired:
 		return modelcall.SignalQuotaExhausted
+	case http.StatusTooManyRequests:
+		return modelcall.SignalRateLimited
+	case http.StatusServiceUnavailable, 529: // 529 is Anthropic's "overloaded"
+		return modelcall.SignalOverloaded
 	}
 	return ""
 }
@@ -1025,7 +1147,7 @@ const debugCap = 4 << 10
 func (a *Adapter) emitDebug(w io.Writer, c modelcall.Call, sent http.Header, status int, res modelcall.Result, err error, dur time.Duration) {
 	id := res.Identity
 	fmt.Fprintf(w, "\n── adapter debug: %s ──\n", a.Recipe.Name)
-	fmt.Fprintf(w, "  request:  POST %s%s model=%q effort=%q prompt=%d bytes\n", a.Recipe.BaseURL, a.chatPath(), c.Model, c.Effort, len(c.Prompt))
+	fmt.Fprintf(w, "  request:  POST %s%s model=%q effort=%q fast=%t prompt=%d bytes\n", a.Recipe.BaseURL, a.chatPath(), c.Model, c.Effort, c.Fast, len(c.Prompt))
 	if sent != nil {
 		fmt.Fprintf(w, "  headers:  %s\n", headerLine(sent))
 	}

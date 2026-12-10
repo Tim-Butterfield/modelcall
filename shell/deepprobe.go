@@ -66,12 +66,38 @@ func (a *Adapter) ProbeDeep(ctx context.Context, spec modelcall.DeepProbeSpec) m
 		WorkDir: dir, Prompt: deepProbePrompt,
 	})
 	stderr, stdout := string(res.Stderr), string(res.Stdout)
+	pr := a.deepProbeVerdict(pctx, res, rerr, budget, bin, spec, stderr, stdout)
+	// A temporary file or home the call could not remove is reported whatever the verdict.
+	if note := cleanupNotes(stderr, a.Recipe.Name); note != "" {
+		pr.Detail += note
+	}
+	return pr
+}
+
+// cleanupNotes returns the lines Invoke appended to stderr for a temporary home or prompt file it could
+// not remove, joined as a detail suffix, or "".
+func cleanupNotes(stderr, recipe string) string {
+	var b strings.Builder
+	for line := range strings.SplitSeq(stderr, "\n") {
+		line = strings.TrimSpace(line)
+		if rest, ok := strings.CutPrefix(line, recipe+": could not remove the "); ok {
+			b.WriteString("; could not remove the ")
+			b.WriteString(rest)
+		}
+	}
+	return b.String()
+}
+
+// deepProbeVerdict judges one deep-probe invocation.
+func (a *Adapter) deepProbeVerdict(pctx context.Context, res modelcall.Result, rerr error, budget time.Duration, bin string, spec modelcall.DeepProbeSpec, stderr, stdout string) modelcall.ProbeResult {
 	timedOut := pctx.Err() == context.DeadlineExceeded || errors.Is(rerr, context.DeadlineExceeded)
 	// The prompt is removed from the output before classifying (see the internal classifier).
 	sig := clihint.ForFailure(clihint.Failure{
 		Stderr: stderr, Stdout: stdout, Prompt: deepProbePrompt, ExitCode: res.ExitCode,
 		Adapter: a.Recipe.Name, TimedOut: timedOut,
 	})
+	// Invoke may already know a cause the output alone does not show, such as a refusal stop reason.
+	sig = clihint.Stronger(sig, res.Signal)
 
 	// On a timeout, the probe's own or the adapter's shorter per-call one, the report names what was
 	// tried and what to do.
@@ -149,7 +175,13 @@ func fixFor(sig modelcall.Signal, bin string, spec modelcall.DeepProbeSpec) stri
 	case clihint.ModelInvalid:
 		return fmt.Sprintf("The CLI rejected the model argument %q. FIX: choose a model this account can use (see the adapter's model discovery) and use it in the call.", spec.Model)
 	case clihint.QuotaExhausted:
-		return "The provider refused the call on a rate limit, usage window or exhausted quota or credit; the provider's own message says when it resets. FIX: wait for the window to reset, or check the account's quota and billing, then re-run this probe."
+		return "The provider refused the call because a usage window, quota or credit is used up; the provider's own message says when it resets. FIX: wait for the window to reset, or check the account's quota and billing, then re-run this probe."
+	case clihint.RateLimited:
+		return "The provider refused the call on a short-term rate limit; the CLI and its login work. FIX: wait a minute, then re-run this probe."
+	case clihint.Overloaded:
+		return "The provider refused the call for lack of capacity; the CLI and its login work. FIX: nothing to set up — re-run this probe later."
+	case clihint.ContextTooLong:
+		return "The provider said the prompt is longer than the model's context window. FIX: choose a model with a larger context window, or shorten the prompt."
 	case clihint.ContentRefused:
 		return "The provider's service declined the probe prompt's content; the CLI and its login work. FIX: nothing to set up — re-run the probe, and if a real call is refused, change what that prompt asks for."
 	case clihint.UpdatePrompt:

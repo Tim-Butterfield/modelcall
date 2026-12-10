@@ -173,7 +173,7 @@ func TestProbeDeep_AdapterTimeoutIsATimeout(t *testing.T) {
 
 // A quota refusal gets its own fix, not the "no recognized blocker" text.
 func TestProbeDeep_QuotaHasItsOwnFix(t *testing.T) {
-	bin := fakeCLI(t, "quota", "echo 'Error: rate limit exceeded, try again later' 1>&2\nexit 1\n")
+	bin := fakeCLI(t, "quota", "echo 'Error: usage limit reached, try again later' 1>&2\nexit 1\n")
 	got := probeAdapter(t, bin).ProbeDeep(context.Background(), modelcall.DeepProbeSpec{})
 	if got.Signal != modelcall.SignalQuotaExhausted || strings.Contains(got.Detail, "No recognized blocker") {
 		t.Errorf("quota deep probe: %+v", got)

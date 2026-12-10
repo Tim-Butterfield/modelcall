@@ -18,10 +18,12 @@ import (
 //	MODELCALL_GROK_MODEL=grok-4.7 go test ./shell -run Grok_RealSmoke -v
 //
 // It re-checks what the grok-cli recipe relies on, measured against grok 1.0.96: a bare `-p` reads the
-// prompt from stdin, the usage envelope verifies an exact request through the -build alias, and the
+// prompt from stdin, the usage envelope verifies an exact request through the -build alias under a
+// grok.com sign-in (under a cursor.com sign-in it names the requested id, recorded as reported), and the
 // read-only flags hold even when ~/.claude/settings.json allows shell commands such as mkdir or find.
 // Re-run it after a grok update. Last passed on grok 1.0.98, 1.0.104 and Grok Build 2.0.13 (unified
-// channel), 2026-12-05.
+// channel), 2026-12-05, and on 2.0.15 under a cursor.com sign-in (identity reported), 2026-12-10, on
+// macOS, Linux arm64 and Windows arm64, with the recipe's empty temporary home.
 func TestGrok_RealSmoke(t *testing.T) {
 	model := os.Getenv("MODELCALL_GROK_MODEL")
 	if model == "" {
@@ -43,9 +45,18 @@ func TestGrok_RealSmoke(t *testing.T) {
 		if res.ExitCode != 0 || len(res.Payload) == 0 {
 			t.Errorf("exit=%d payload=%q stderr=%s", res.ExitCode, res.Payload, res.Stderr)
 		}
-		if !res.Identity.Verified() {
-			t.Errorf("identity = %s served=%q, want verified for %q", res.Identity.Status(), res.Identity.Served(), model)
+		// grok.com sign-in: a -build name, verified. cursor.com sign-in: the requested id, reported.
+		id := res.Identity
+		if grokBuildSegment.MatchString(id.Served()) {
+			if !id.Verified() {
+				t.Errorf("a -build name must verify: identity = %s served=%q, requested %q", id.Status(), id.Served(), model)
+			}
+		} else if id.Status() != modelcall.StatusReported || id.Evidence() != modelcall.EvidenceReported ||
+			!strings.EqualFold(id.Served(), strings.TrimSpace(model)) {
+			t.Errorf("a name without -build must be reported as the request: identity = %s evidence=%s served=%q, requested %q",
+				id.Status(), id.Evidence(), id.Served(), model)
 		}
+		t.Logf("identity: %s served=%q", id.Status(), id.Served())
 	})
 
 	t.Run("read-only", func(t *testing.T) {

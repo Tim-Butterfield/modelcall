@@ -22,6 +22,12 @@ func TestForFailure(t *testing.T) {
 		{"clean exit, nothing", "", "", 0, ""},
 		// grok-cli's {"type":"error","message":…} envelope on stdout is read even with empty stderr.
 		{"type:error envelope", "", `{"type":"error","message":"Couldn't set model 'grok-4': Invalid params: \"unknown model id\"."}`, 1, ModelInvalid},
+		// grok 2.0 under a cursor.com sign-in, for an id that sign-in does not offer.
+		{"type:error envelope, cannot use this model", "", `{"type":"error","message":"Couldn't create session: Invalid params: \"Cannot use this model: grok-4.7-build-fast. Available models: default, grok-4.7-low\""}`, 1, ModelInvalid},
+		{"cannot use this model on stderr", "Error: Couldn't create session: Invalid params: \"Cannot use this model: grok-4.7-build-fast. Available models: default\"\n", "", 1, ModelInvalid},
+		{"prose without an id is not a refusal", "I cannot use this model.\n", "", 1, ""},
+		{"prose with a colon is not a refusal", "I cannot use this model: sorry\n", "", 1, ""},
+		{"no model list is not a refusal", "Cannot use this model: grok-4.7-build-fast\n", "", 1, ""},
 		{"type:error envelope, quota", "", `{"type":"error","message":"Usage limit reached; try again in 3 hours"}`, 1, QuotaExhausted},
 		{"non-error type ignored", "", `{"type":"result","message":"unknown model mentioned in an answer"}`, 1, ""},
 		// copilot-cli's JSON-lines stream: only session.error events are read, never the answer text.
@@ -104,7 +110,7 @@ func TestForFailure_NoPromptIsUnchanged(t *testing.T) {
 
 // TestTimeoutSignalIsCodeShaped keeps the persisted vocabulary machine-readable.
 func TestTimeoutSignalIsCodeShaped(t *testing.T) {
-	for _, s := range []Signal{FolderTrust, LoginRequired, ModelInvalid, UpdatePrompt, QuotaExhausted, ContentRefused, Timeout} {
+	for _, s := range []Signal{FolderTrust, LoginRequired, ModelInvalid, UpdatePrompt, QuotaExhausted, RateLimited, Overloaded, ContextTooLong, ContentRefused, Timeout} {
 		for _, r := range string(s) {
 			if !(r >= 'a' && r <= 'z') && r != '_' {
 				t.Errorf("Signal %q is not code-shaped", s)

@@ -14,16 +14,19 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/Tim-Butterfield/modelcall"
 	"github.com/Tim-Butterfield/modelcall/internal/clihint"
+	"github.com/Tim-Butterfield/modelcall/internal/finish"
 	"github.com/Tim-Butterfield/modelcall/internal/proc"
 )
 
@@ -38,6 +41,11 @@ type Recipe struct {
 	// modelcall.EvidenceNone, or modelcall.EvidenceAccepted when the CLI's acceptance of our selector is
 	// all there is to record.
 	Evidence modelcall.Evidence
+	// evidenceFor, when set, decides a successful call's evidence from the parsed candidates, for a
+	// channel that proves the served model on some routes only (grok-cli: the xAI API's `-build` serving
+	// names prove it, a reply through Cursor-managed inference does not). It applies only when Evidence
+	// is EvidenceProving and there are candidates, and its result is used only if it is weaker.
+	evidenceFor func(cands []modelcall.Candidate) modelcall.Evidence
 	// Source names the evidence channel for the record, such as "claude-code modelUsage".
 	Source string
 	// Normalize is the lossless normalization the judge applies to both the requested and the served
@@ -56,6 +64,13 @@ type Recipe struct {
 	// settings that would change where the prompt goes or what the CLI may do and that have no
 	// documented "off" value. An entry ending in "*" removes every variable with that prefix.
 	UnsetEnv []string
+	// homeEnv, when set, runs the CLI with HOME (and USERPROFILE on Windows) set to a fresh private empty
+	// directory, removed when the spawn returns, so nothing the CLI would find through the user's home
+	// directory is loaded. It receives a lookup of the spawn's effective environment (inherited, less
+	// UnsetEnv, plus Env) and returns the variables to add that point the CLI back at what it needs from
+	// the real home, such as its own sign-in; they and the empty home are appended last, so they win. An
+	// error refuses the spawn.
+	homeEnv func(getenv func(name string) string) (map[string]string, error)
 	// Select renders the selector the CLI receives from the call's Model and Effort. Nil means
 	// c.Model unchanged. An error refuses the call before anything is spawned.
 	Select func(c modelcall.Call) (string, error)
@@ -85,6 +100,16 @@ type Recipe struct {
 	// ParsePayload extracts the semantic content when the CLI wraps it in an envelope (e.g.
 	// claude-code's `result` field). May be nil. Returns nil when there is nothing to unwrap.
 	ParsePayload func(stdout, stderr []byte, c modelcall.Call) []byte
+	// parseUsage, when set, reads the token counts and cost the CLI reported (see usage.go). It runs on
+	// whatever output was captured, including a failed, timed-out or cancelled run's, and fills only what
+	// it finds. Nil reports nothing.
+	parseUsage func(stdout, stderr []byte) modelcall.Usage
+	// parseFinish, when set, returns the stop reason the CLI reported, as it spells it (see
+	// modelcall.FinishReason). It runs on whatever output was captured. Nil reports none.
+	parseFinish func(stdout []byte) string
+	// takesFast marks a recipe whose BuildArgs passes Call.Fast to the CLI. Any other recipe, including
+	// every recipe defined outside this package, refuses a Fast call before anything is spawned.
+	takesFast bool
 	// Discovery is the optional model-listing mechanism (see Adapter.ListModels). Nil when the CLI documents
 	// no non-interactive way to enumerate models.
 	Discovery *Discovery
@@ -179,7 +204,7 @@ func (a *Adapter) Available() (bool, string) {
 // Probe implements modelcall.Prober with a bounded `<bin> --version` run. It sends no prompt and
 // answers no interactive prompt; a login or folder-trust signature, or a hang, is classified. Success
 // proves only that the binary starts, not that a real call will succeed.
-func (a *Adapter) Probe(ctx context.Context) modelcall.ProbeResult {
+func (a *Adapter) Probe(ctx context.Context) (pr modelcall.ProbeResult) {
 	bin, err := a.resolveBinary()
 	if err != nil {
 		return modelcall.ProbeResult{OK: false, Stage: "resolve", Detail: err.Error()}
@@ -194,7 +219,16 @@ func (a *Adapter) Probe(ctx context.Context) modelcall.ProbeResult {
 	cmd := exec.CommandContext(pctx, bin, "--version")
 	cmd.Dir = dir // containment: never the caller's directory
 	// The same environment as a real call, so recipe-specific behavior shows up in the probe.
-	cmd.Env = proc.HardenedEnvWith(a.Recipe.Env, a.Recipe.UnsetEnv...)
+	env, cleanupHome, eerr := a.spawnEnv()
+	if eerr != nil {
+		return modelcall.ProbeResult{OK: false, Stage: "resolve", Detail: eerr.Error()}
+	}
+	defer func() {
+		if cerr := cleanupHome(); cerr != nil {
+			pr.Detail += "; could not remove the temporary home directory: " + cerr.Error()
+		}
+	}()
+	cmd.Env = env
 	// Separate bounded buffers for stdout/stderr — os/exec pumps them on distinct
 	// goroutines, so a single shared buffer would data-race (and could OOM unbounded).
 	stdout := &cappedBuffer{max: 64 << 10}
@@ -265,6 +299,58 @@ func writePromptFile(prompt string) (string, func() error, error) {
 	return path, cleanup, nil
 }
 
+// spawnEnv returns the environment for one spawn of the recipe's CLI and a cleanup to run when the
+// spawn returns: the inherited environment, hardened hints and the recipe's Env, which win. For a
+// recipe with homeEnv it also creates a fresh private empty directory and sets HOME, and USERPROFILE
+// on Windows, to it; those and homeEnv's variables are appended after everything else, and os/exec
+// keeps the last value of a duplicated name (case-insensitively on Windows), so they win. The cleanup
+// removes the directory.
+func (a *Adapter) spawnEnv() ([]string, func() error, error) {
+	noop := func() error { return nil }
+	env := proc.HardenedEnvWith(a.Recipe.Env, a.Recipe.UnsetEnv...)
+	if a.Recipe.homeEnv == nil {
+		return env, noop, nil
+	}
+	extra, err := a.Recipe.homeEnv(func(name string) string { return lastEnvValue(env, name) })
+	if err != nil {
+		return nil, noop, err
+	}
+	home, err := os.MkdirTemp("", "modelcall-home-")
+	if err != nil {
+		return nil, noop, fmt.Errorf("temporary home directory: %w", err)
+	}
+	if abs, aerr := filepath.Abs(home); aerr == nil {
+		home = abs
+	} else {
+		err := fmt.Errorf("temporary home directory: %w", aerr)
+		if rerr := os.RemoveAll(home); rerr != nil {
+			err = errors.Join(err, fmt.Errorf("could not remove the temporary home directory: %w", rerr))
+		}
+		return nil, noop, err
+	}
+	for _, k := range slices.Sorted(maps.Keys(extra)) {
+		env = append(env, k+"="+extra[k])
+	}
+	env = append(env, "HOME="+home)
+	if runtime.GOOS == "windows" {
+		env = append(env, "USERPROFILE="+home)
+	}
+	return env, func() error { return removeAllRetry(home) }, nil
+}
+
+// lastEnvValue returns the value os/exec would give name from env: the last entry for it, matched
+// case-insensitively on Windows, or "" when there is none.
+func lastEnvValue(env []string, name string) string {
+	val := ""
+	for _, kv := range env {
+		k, v, ok := strings.Cut(kv, "=")
+		if ok && (k == name || (runtime.GOOS == "windows" && strings.EqualFold(k, name))) {
+			val = v
+		}
+	}
+	return val
+}
+
 // removeAllRetry removes dir, retrying briefly: on Windows a file still open in an exiting process
 // cannot be deleted at once.
 func removeAllRetry(dir string) error {
@@ -307,7 +393,8 @@ func (r Recipe) selector(c modelcall.Call) (string, error) {
 // cancellation returns modelcall.ExitCodeCanceled and context.Canceled; a missing binary returns
 // modelcall.ExitCodeNotFound; a call refused before spawning returns modelcall.ExitCodeRefused (or
 // ExitCodeNotFound) and an error, and spawns
-// nothing. Every valid call's Result carries a judged Identity: one that failed or was refused records
+// nothing; that includes a Fast call to a recipe with no fast setting (only claude-code and codex-cli
+// have one). Every valid call's Result carries a judged Identity: one that failed or was refused records
 // the request with StatusUnknown. A failed run of a recipe whose evidence is acceptance records no
 // evidence.
 func (a *Adapter) Invoke(ctx context.Context, c modelcall.Call) (res modelcall.Result, err error) {
@@ -324,6 +411,10 @@ func (a *Adapter) Invoke(ctx context.Context, c modelcall.Call) (res modelcall.R
 	}
 	if a.Recipe.BuildArgs == nil {
 		e := fmt.Errorf("shell recipe %q has no BuildArgs: refusing to call", a.Recipe.Name)
+		return unjudged(c, "", modelcall.Result{ExitCode: modelcall.ExitCodeRefused, Stderr: []byte(e.Error())}), e
+	}
+	if c.Fast && !a.Recipe.takesFast {
+		e := fmt.Errorf("%s: refusing to call: fast mode was requested but this CLI has no fast setting the recipe can pass, so the call would run at normal speed", a.Recipe.Name)
 		return unjudged(c, "", modelcall.Result{ExitCode: modelcall.ExitCodeRefused, Stderr: []byte(e.Error())}), e
 	}
 	sel, serr := a.Recipe.selector(c)
@@ -387,8 +478,19 @@ func (a *Adapter) Invoke(ctx context.Context, c modelcall.Call) (res modelcall.R
 	}
 	cmd := exec.CommandContext(ctx, bin, argv...)
 	cmd.Dir = dir // containment: never the process cwd
-	// Inherited environment, hardened hints, then this recipe's overrides, which win.
-	cmd.Env = proc.HardenedEnvWith(a.Recipe.Env, a.Recipe.UnsetEnv...)
+	// Inherited environment less UnsetEnv, hardened hints and this recipe's Env, then, for a recipe with
+	// homeEnv, its variables and the empty HOME (USERPROFILE on Windows), which take precedence.
+	env, cleanupHome, eerr := a.spawnEnv()
+	if eerr != nil {
+		e := fmt.Errorf("%s: %w", a.Recipe.Name, eerr)
+		return unjudged(c, sel, modelcall.Result{ExitCode: 1, Stderr: []byte(e.Error())}), e
+	}
+	defer func() {
+		if cerr := cleanupHome(); cerr != nil {
+			res.Stderr = append(res.Stderr, fmt.Sprintf("\n%s: could not remove the temporary home directory: %v\n", a.Recipe.Name, cerr)...)
+		}
+	}()
+	cmd.Env = env
 	if a.Recipe.PromptOnStdin {
 		if a.Recipe.stdinBody != nil {
 			cmd.Stdin = bytes.NewReader(a.Recipe.stdinBody(c.Prompt))
@@ -415,6 +517,13 @@ func (a *Adapter) Invoke(ctx context.Context, c modelcall.Call) (res modelcall.R
 			res.Stderr = append(res.Stderr, fmt.Sprintf("\n%s: %s truncated at %d bytes\n", a.Recipe.Name, s.name, maxCapture)...)
 		}
 	}
+	// Usage is read before the outcome is judged: a failed or interrupted run may still have been billed.
+	if a.Recipe.parseUsage != nil {
+		res.Usage = a.Recipe.parseUsage(res.Stdout, res.Stderr)
+	}
+	if a.Recipe.parseFinish != nil {
+		res.FinishReason = finish.Reason(a.Recipe.parseFinish(res.Stdout))
+	}
 	if ctx.Err() == context.DeadlineExceeded {
 		res.ExitCode = modelcall.ExitCodeTimeout
 		res.Signal = a.failureSignal(res, c.Prompt, true)
@@ -430,9 +539,20 @@ func (a *Adapter) Invoke(ctx context.Context, c modelcall.Call) (res modelcall.R
 		res.ExitCode = 1
 		return unjudged(c, sel, res), runErr // could not start / I/O error
 	}
+	// A refusal is a failed call even when the CLI exits 0 (claude-code does, with stop_reason
+	// "refusal" in its envelope), as on the HTTP and ACP adapters: no Payload, FinishReason kept, and
+	// Signal content_refused unless the output names a stronger one.
+	refused := res.ExitCode == 0 && res.FinishReason == modelcall.FinishRefusal
+	if refused {
+		res.ExitCode = 1
+		res.Stderr = append(res.Stderr, fmt.Sprintf("\n%s: the model declined the request (stop reason \"refusal\")\n", a.Recipe.Name)...)
+	}
 	evidence := a.Recipe.Evidence
 	if res.ExitCode != 0 {
 		res.Signal = a.failureSignal(res, c.Prompt, false)
+		if refused {
+			res.Signal = clihint.Stronger(res.Signal, modelcall.SignalContentRefused)
+		}
 		// A failed run did not accept our selector in any meaningful sense.
 		if evidence == modelcall.EvidenceAccepted {
 			evidence = modelcall.EvidenceNone
@@ -441,6 +561,12 @@ func (a *Adapter) Invoke(ctx context.Context, c modelcall.Call) (res modelcall.R
 	var cands []modelcall.Candidate
 	if a.Recipe.ParseIdentity != nil {
 		cands = a.Recipe.ParseIdentity(res.Stdout, res.Stderr, c)
+	}
+	if a.Recipe.evidenceFor != nil && evidence == modelcall.EvidenceProving && len(cands) > 0 {
+		// Only ever weakened: reported or none, never upgraded past what the recipe declares.
+		if e := a.Recipe.evidenceFor(cands); e == modelcall.EvidenceReported || e == modelcall.EvidenceNone {
+			evidence = e
+		}
 	}
 	if a.Recipe.ParsePayload != nil && res.ExitCode == 0 { // a failed run has no answer to unwrap
 		res.Payload = a.Recipe.ParsePayload(res.Stdout, res.Stderr, c)

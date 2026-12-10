@@ -8,11 +8,14 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
 
 	"github.com/Tim-Butterfield/modelcall"
+	"github.com/Tim-Butterfield/modelcall/internal/finish"
 	"github.com/Tim-Butterfield/modelcall/internal/naming"
 )
 
@@ -45,6 +48,11 @@ import (
 // model slug). The other recipes have no effort setting — agy-cli binds the reasoning tier into the
 // model name, gemini-cli and ollama take none — so they refuse a non-empty Effort
 // before spawning rather than run without it.
+//
+// Call.Fast is passed by claude-code (`--settings {"fastMode":true}`) and codex-cli (`-c
+// service_tier="priority"`, Codex's "Fast" tier). The other CLIs have no fast setting a recipe can
+// pass, so they refuse a Fast call before spawning; where a CLI offers a faster model, name it as the
+// Model instead.
 //
 // The agy-cli and devin-cli self-reports exist only when the caller's prompt asks the model to answer
 // with the identity wrapper
@@ -162,10 +170,17 @@ func codexRecipe() Recipe {
 			if c.Effort != "" {
 				args = append(args, "-c", "model_reasoning_effort="+c.Effort)
 			}
+			// Fast is Codex's "Fast" service tier, whose id is "priority" for every model in its
+			// catalog (codex 0.175.0). Requested, not verified: a model that does not advertise the
+			// tier gets a warning and the tier is left out of the request.
+			if c.Fast {
+				args = append(args, "-c", `service_tier="priority"`)
+			}
 			// No prompt argument: `codex exec` reads its instructions from stdin.
 			return args
 		},
 		PromptOnStdin: true,
+		takesFast:     true,
 		// Discovery uses the offline bundled catalog, never a networked refresh. A Codex version
 		// without the subcommand reports discovery as failed.
 		Discovery: &Discovery{Args: []string{"debug", "models", "--bundled"}, Kind: "bundled", Parse: parseCodexBundled},
@@ -194,6 +209,13 @@ func claudeRecipe() Recipe {
 			if c.Effort != "" {
 				args = append(args, "--effort", c.Effort)
 			}
+			// Print mode leaves fast mode off unless the session opts in (the envelope reports
+			// fast_mode_disabled_reason "sdk_opt_in_required"); the fastMode setting is that opt-in.
+			// The envelope's usage.speed then reports "fast", or "standard" when the model has no
+			// fast mode (claude 2.1.341, 2026-12-10).
+			if c.Fast {
+				args = append(args, "--settings", `{"fastMode":true}`)
+			}
 			// Only a directory the caller chose is added; a private temporary one needs no grant.
 			if c.WorkDir != "" {
 				args = append(args, "--add-dir", c.WorkDir)
@@ -203,6 +225,9 @@ func claudeRecipe() Recipe {
 		PromptOnStdin: true,
 		ParseIdentity: parseModelUsage,
 		ParsePayload:  parseClaudePayload,
+		parseUsage:    parseClaudeUsage, // cost and tokens
+		parseFinish:   claudeFinish,
+		takesFast:     true,
 	}
 }
 
@@ -218,14 +243,29 @@ var grokEfforts = []string{"low", "medium", "high", "xhigh"}
 // Bash(mkdir:*) or Bash(find:*) executed. The built-in tool allowlist `--tools read,grep,glob` is
 // therefore load-bearing: with no shell, write or edit tool present, no imported rule can fire. dontAsk
 // refuses anything else that no rule pre-approves, such as MCP tools, because a headless run cannot
-// ask; grokEnv also stops grok loading MCP servers from Claude Code's and Cursor's configuration. `--sandbox read-only`
-// is not used: with tool approval it let grok overwrite a file and run `touch`. `--permission-mode plan`
+// ask; grokEnv also stops grok loading MCP servers from Claude Code's and Cursor's settings files. Those
+// switches miss Claude Code plugins, whose hooks run in a headless call, so grokHomeEnv runs grok with
+// an empty home: Claude Code's and Cursor's files are then not found at all, and the allowlist remains
+// the guard against rules in grok's own configuration. `--sandbox read-only` is not used: with tool approval it let grok overwrite a file and run `touch`. `--permission-mode plan`
 // is not used: grok answers with a plan instead of the requested output.
 //
-// The `--output-format json` envelope's `modelUsage` object is keyed by the model the xAI API reported
-// for the response, with the same shape as claude-code's: the CLI sends the requested id ("grok-4.7")
-// and the response names "grok-4.7-build". That rename is the echo test the evidence needs, so the
-// channel is proving. grokCanon treats the `-build` serving name as the requested base id.
+// The `--output-format json` envelope's `modelUsage` object names the model reported for the response,
+// with the same shape as claude-code's. Under a grok.com sign-in the CLI sends the requested id
+// ("grok-4.7") to the xAI API and the response names "grok-4.7-build": that rename is the echo test the
+// evidence needs, so a reply whose producing names all have a `-build` segment is proving. Under a cursor.com sign-in (grok 2.0
+// unified channel) the call goes through Cursor-managed inference, and `modelUsage` names the requested
+// id unchanged ("grok-4.7"), even for a request of "grok-4.7-high", so nothing shows the name came from
+// the serving model; grokEvidence records such a name as reported. grokCanon treats the `-build`
+// serving name as the requested base id.
+//
+// `-m` takes the base ids `grok models` lists, with the level in `--reasoning-effort`. grok 2.0 also
+// accepts an effort-suffixed name such as "grok-4.7-high" (Cursor's backend catalog uses that form) and
+// reports the base name, which could never match the request, so grokSelect refuses one before
+// spawning and points to Effort.
+//
+// A call can outlast the default 600-second timeout: under a cursor.com sign-in, grok-4.7 at effort
+// high took about 19 minutes per call in a code review (grok 2.0.15, 2026-12-10) and then succeeded.
+// A caller that expects slow turns sets Adapter.Timeout; an expired timeout reports ExitCodeTimeout.
 //
 // Headless grok refuses `--add-dir` ("a session works only in its cwd"); the call's WorkDir is already
 // the process's working directory, so nothing is lost. A bare `-p` reads the prompt from stdin.
@@ -237,12 +277,15 @@ func grokRecipe() Recipe {
 	return Recipe{
 		Name: "grok-cli", Detect: "grok",
 		Egress: modelcall.Egress{Destination: "xAI",
-			Note: "a third-party model id (Anthropic, Google, OpenAI) is routed onward to that provider, and a [model.*] entry in grok's config.toml can send any id to the endpoint it names"},
-		Evidence:  modelcall.EvidenceProving,
-		Source:    "grok-cli modelUsage",
-		Normalize: grokCanon,
-		Select:    grokSelect,
-		Env:       grokEnv(),
+			Note: "under a cursor.com sign-in the prompt goes first to Cursor-managed inference, which passes it on to the serving model; a third-party model id (Anthropic, Google, OpenAI) is routed onward to that provider, and a [model.*] entry in grok's config.toml can send any id to the endpoint it names"},
+		// Proving at most: grokEvidence weakens a reply whose name has no `-build` segment to reported.
+		Evidence:    modelcall.EvidenceProving,
+		evidenceFor: grokEvidence,
+		Source:      "grok-cli modelUsage",
+		Normalize:   grokCanon,
+		Select:      grokSelect,
+		Env:         grokEnv(),
+		homeEnv:     grokHomeEnv,
 		BuildArgs: func(c modelcall.Call, sel string) []string {
 			args := withModelFlag(nil, "-m", sel)
 			if c.Effort != "" {
@@ -260,6 +303,8 @@ func grokRecipe() Recipe {
 		answerInPayloadOnly: true,
 		ParseIdentity:       parseModelUsage,
 		ParsePayload:        parseGrokPayload,
+		parseUsage:          parseGrokUsage, // tokens; grok reports no cost
+		parseFinish:         grokFinish,
 		// `grok models` prints the ids `-m` accepts. It reports the login and may consult xAI for the
 		// catalog, so it is best effort rather than an offline listing.
 		Discovery: &Discovery{Args: []string{"models"}, Kind: "best_effort", Parse: parseGrokModels},
@@ -272,9 +317,11 @@ func grokRecipe() Recipe {
 //     flag cannot bring memory back. Only an enterprise requirements.toml outranks it.
 //   - GROK_CLAUDE_MCPS_ENABLED, GROK_CLAUDE_HOOKS_ENABLED, GROK_CURSOR_MCPS_ENABLED and
 //     GROK_CURSOR_HOOKS_ENABLED (false) stop grok loading MCP servers and hooks from Claude Code's and
-//     Cursor's configuration. MCP tools are not removed by --tools, and an allow rule imported from
+//     Cursor's settings files. MCP tools are not removed by --tools, and an allow rule imported from
 //     ~/.claude/settings.json would pre-approve one even under dontAsk; imported hooks would run the
-//     user's own commands inside every call.
+//     user's own commands inside every call. These switches do not cover plugins: grok 2.0.15 still
+//     loads Claude Code plugins, with their hooks and MCP servers, under them. grokHomeEnv's empty
+//     home does.
 //   - GROK_DISABLE_AUTOUPDATER=1 keeps a call from updating the installed CLI, and
 //     GROK_DISABLE_EXPERIMENTS=1 keeps remote experiments from changing its settings or channel.
 func grokEnv() map[string]string {
@@ -289,12 +336,98 @@ func grokEnv() map[string]string {
 	}
 }
 
-// grokSelect passes c.Model unchanged and refuses an effort grok does not accept, before spawning.
+// grokHomeEnv is grok-cli's homeEnv: grok runs with an empty temporary HOME (USERPROFILE on Windows)
+// and GROK_HOME pointing at the real ~/.grok, unless the spawn's environment (inherited, less
+// UnsetEnv, plus the recipe's Env) already has a non-empty GROK_HOME, which is then kept unchanged. An
+// empty GROK_HOME counts as unset and is replaced, as it would leave grok looking under the empty home
+// and lose the sign-in. The real home directory is looked up only when the default is needed.
+//
+// grok 2.0.15 loads Claude Code plugins from ~/.claude/plugins (those enabled in
+// ~/.claude/settings.json) whatever the GROK_CLAUDE_* switches say, and no flag, environment variable
+// or GROK_CONFIG overlay key turns that off. A plugin brings hooks and MCP servers: a headless `grok -p`
+// counts the folder as trusted for the user's own hooks, so a plugin's SessionStart and
+// UserPromptSubmit commands run in every call, outside the --tools allowlist, and the latter receives
+// the prompt. Under the empty home grok finds none of that, nor ~/.claude/Claude.md (sent to the model
+// as instructions), Claude skills, the permission rules in ~/.claude/settings.json, or anything else it
+// or a tool would find through HOME, such as git's global configuration or credential helpers. The
+// grok sign-in, configuration and folder-trust store live in GROK_HOME and still apply; so does the
+// macOS keychain. Measured on grok 2.0.15 under a cursor.com sign-in (2026-12-10): `grok inspect`
+// lists no plugin, hook, MCP server, Claude.md or Claude skill, a billed call's debug log shows
+// "plugins: discovery complete discovered=0" and no hook load, the call answers, and the empty
+// directory stays empty; an untrusted project folder stays untrusted. On Windows (grok 2.0.15, arm64,
+// cursor.com sign-in, 2026-12-10) grok finds the user's settings through USERPROFILE, not HOME: the
+// empty USERPROFILE removed a user hook and 14 skills found in the profile, an empty HOME alone
+// removed nothing, and the real smoke test passed with no temporary home left behind.
+func grokHomeEnv(getenv func(string) string) (map[string]string, error) {
+	if getenv("GROK_HOME") != "" {
+		return nil, nil
+	}
+	realHome, err := os.UserHomeDir()
+	if err != nil {
+		return nil, fmt.Errorf("GROK_HOME is not set and the home directory is unknown: %w", err)
+	}
+	return map[string]string{"GROK_HOME": filepath.Join(realHome, ".grok")}, nil
+}
+
+// grokSelect passes c.Model unchanged. Before spawning it refuses an effort grok does not accept, and
+// a model name ending in a reasoning level ("grok-4.7-high"), which grok would accept but report as the
+// base name, with a hint to pass the level as Effort.
 func grokSelect(c modelcall.Call) (string, error) {
 	if c.Effort != "" && !slices.Contains(grokEfforts, c.Effort) {
 		return "", fmt.Errorf("effort %q is not a grok-cli reasoning level (%s)", c.Effort, strings.Join(grokEfforts, ", "))
 	}
+	m := strings.TrimSpace(c.Model)
+	for _, e := range grokEfforts {
+		if base, ok := cutSuffixFold(m, "-"+e); ok && base != "" {
+			return "", fmt.Errorf("model %q ends in the reasoning level %q; grok-cli takes the level separately: use Model %q with Effort %q", c.Model, e, base, e)
+		}
+	}
 	return c.Model, nil
+}
+
+// cutSuffixFold is strings.CutSuffix with the suffix matched case-insensitively.
+func cutSuffixFold(s, suffix string) (string, bool) {
+	if len(s) >= len(suffix) && strings.EqualFold(s[len(s)-len(suffix):], suffix) {
+		return s[:len(s)-len(suffix)], true
+	}
+	return s, false
+}
+
+// grokBuildSegment matches the `-build` segment of an xAI API serving name: "grok-4.7-build" (the
+// name for a request of "grok-4.7") or "grok-4.7-build-fast".
+var grokBuildSegment = regexp.MustCompile(`(?i)-build(?:-|$)`)
+
+// grokEvidence is grok-cli's per-call evidence: proving only when every reported name has a `-build`
+// segment, the xAI API's serving form. The echo test behind that is the rename of a base id ("grok-4.7"
+// comes back as "grok-4.7-build"); a requested "-build" id such as "grok-4.7-build-fast" comes back
+// unchanged, but such ids exist only in the xAI catalog (a cursor.com sign-in refuses them), so the
+// segment marks a reply the xAI API named rather than one Cursor-managed inference passed back. Any
+// other name, such as the unchanged "grok-4.7" a cursor.com sign-in reports, is reported: it may repeat
+// the request, so it is recorded and never fails a call.
+//
+// Only the producers the judge weighs are checked: blank names are dropped, and a name with no output
+// tokens is dropped when another has some, so a non-producing key cannot turn a proven substitution
+// into a report.
+func grokEvidence(cands []modelcall.Candidate) modelcall.Evidence {
+	var names []string
+	producing := false
+	for _, c := range cands {
+		producing = producing || (strings.TrimSpace(c.Model) != "" && c.Weight > 0)
+	}
+	for _, c := range cands {
+		if m := strings.TrimSpace(c.Model); m != "" && (!producing || c.Weight > 0) {
+			names = append(names, m)
+		}
+	}
+	if len(names) == 0 {
+		return modelcall.EvidenceReported
+	}
+	for _, m := range names {
+		if !grokBuildSegment.MatchString(m) {
+			return modelcall.EvidenceReported
+		}
+	}
+	return modelcall.EvidenceProving
 }
 
 // grokCanon removes one trailing "-build" (any case), the name the xAI API reports when it serves a
@@ -313,7 +446,8 @@ func grokCanon(s string) string {
 
 // parseGrokPayload returns the answer from a grok `--output-format json` envelope: its `text` field,
 // or `result` (documented as the same text, kept for print-mode scripts) when `text` is absent. It
-// returns nil unless the turn ended normally: `stopReason` must be "end_turn" (grok documents that an
+// returns nil unless the turn ended normally: `stopReason` must normalize to end_turn, as
+// Result.FinishReason reports it (grok documents that an
 // unrecognized stop reason is not a success, and can exit 0 with "cancelled" and a partial `text`),
 // the object must not be an error (`type` "error" or `is_error` true), and `modelUsage` must be
 // present. A nil payload makes the caller fall back to raw stdout.
@@ -326,7 +460,7 @@ func parseGrokPayload(stdout, _ []byte, _ modelcall.Call) []byte {
 		StopReason string                     `json:"stopReason"`
 		ModelUsage map[string]json.RawMessage `json:"modelUsage"`
 	}
-	if json.Unmarshal(stdout, &env) != nil || len(env.ModelUsage) == 0 || env.StopReason != "end_turn" ||
+	if json.Unmarshal(stdout, &env) != nil || len(env.ModelUsage) == 0 || finish.Reason(env.StopReason) != modelcall.FinishEndTurn ||
 		env.IsError || env.Type == "error" {
 		return nil
 	}
@@ -393,6 +527,7 @@ func copilotRecipe() Recipe {
 		PromptOnStdin: true,
 		ParseIdentity: parseCopilotIdentity,
 		ParsePayload:  parseCopilotPayload,
+		parseUsage:    parseCopilotUsage, // output tokens only
 	}
 }
 
@@ -626,8 +761,8 @@ func agyResponse(stdout []byte) ([]byte, bool) {
 			Event string `json:"event"`
 		}
 		if json.Unmarshal([]byte(line), &head) != nil {
-			if strings.Contains(line, `"result"`) {
-				ok = false // a truncated or corrupt result event
+			if strings.HasPrefix(line, "{") && strings.Contains(line, `"result"`) {
+				ok = false // a truncated or corrupt result event (a plain-text line is not one)
 			}
 			continue
 		}
@@ -697,6 +832,7 @@ func agyRecipe() Recipe {
 		answerInPayloadOnly: true,
 		ParseIdentity:       parseAgySelfReport, // weak self-report (wrapper or bare) → display-name form
 		ParsePayload:        parseAgyPayload,    // the answer, with the identity wrapper stripped
+		parseUsage:          parseAgyUsage,      // tokens; agy reports no cost
 		// `agy models` lists the display names `--model` accepts (variant suffixes like
 		// "(High)"/"(Thinking)" encode the reasoning tier — name-bound, no separate effort).
 		Discovery: &Discovery{Args: []string{"models"}, Kind: "best_effort", Parse: parseAgyModels},

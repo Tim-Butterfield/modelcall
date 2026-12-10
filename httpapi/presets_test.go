@@ -121,7 +121,8 @@ func TestAnthropic_ErrorShapes(t *testing.T) {
 	}{
 		{404, `{"type":"error","error":{"type":"not_found_error","message":"model: claude-nonexistent-9"},"request_id":"req_1"}`, "", "model: claude-nonexistent-9"},
 		{401, `{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}`, modelcall.SignalLoginRequired, "invalid x-api-key"},
-		{429, `{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}`, modelcall.SignalQuotaExhausted, "slow down"},
+		{429, `{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}`, modelcall.SignalRateLimited, "slow down"},
+		{529, `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`, modelcall.SignalOverloaded, "Overloaded"},
 	} {
 		a := presetAdapter(t, Anthropic(), func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(tc.status)

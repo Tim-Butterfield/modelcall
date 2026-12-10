@@ -153,6 +153,30 @@ func TestInvokeUsage(t *testing.T) {
 	}
 }
 
+// The Messages API's input_tokens excludes the cache; Usage counts the whole prompt.
+func TestDecodeMessagesUsageIncludesCache(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		want       modelcall.Usage
+	}{
+		{"cache added", `{"type":"message","model":"m","content":[{"type":"text","text":"x"}],"usage":{"input_tokens":2,"cache_creation_input_tokens":17901,"cache_read_input_tokens":11509,"output_tokens":5,"speed":"fast"}}`,
+			modelcall.Usage{InputTokens: 29412, HasInputTokens: true, OutputTokens: 5, HasOutputTokens: true,
+				CacheReadTokens: 11509, HasCacheReadTokens: true, CacheWriteTokens: 17901, HasCacheWriteTokens: true, Speed: "fast"}},
+		{"no cache fields", `{"type":"message","model":"m","usage":{"input_tokens":18,"output_tokens":4}}`,
+			modelcall.Usage{InputTokens: 18, HasInputTokens: true, OutputTokens: 4, HasOutputTokens: true}},
+		{"cache without input is not the prompt", `{"type":"message","model":"m","usage":{"cache_read_input_tokens":9,"output_tokens":1}}`,
+			modelcall.Usage{OutputTokens: 1, HasOutputTokens: true, CacheReadTokens: 9, HasCacheReadTokens: true}},
+	} {
+		ans, err := decodeMessages([]byte(tc.body))
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if ans.usage != tc.want {
+			t.Errorf("%s: usage = %+v, want %+v", tc.name, ans.usage, tc.want)
+		}
+	}
+}
+
 func TestInvokeNoModelInResponseIsNoEvidence(t *testing.T) {
 	a := newTestAdapter(t, func(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, completionBody("", "x"))
@@ -236,8 +260,8 @@ func TestInvokeErrorObjectWithStatusOK(t *testing.T) {
 		t.Fatalf("exit %d, stderr %q", res.ExitCode, res.Stderr)
 	}
 	// The object's code is the upstream status, so it is classified though the HTTP status is 200.
-	if res.Signal != modelcall.SignalQuotaExhausted {
-		t.Errorf("Signal = %q, want %q", res.Signal, modelcall.SignalQuotaExhausted)
+	if res.Signal != modelcall.SignalRateLimited {
+		t.Errorf("Signal = %q, want %q", res.Signal, modelcall.SignalRateLimited)
 	}
 }
 
@@ -245,6 +269,8 @@ func TestInvokeErrorObjectCodeClassified(t *testing.T) {
 	for body, want := range map[string]modelcall.Signal{
 		`{"error":{"message":"denied","code":"401"}}`:          modelcall.SignalLoginRequired,
 		`{"error":{"message":"denied","code":402}}`:            modelcall.SignalQuotaExhausted,
+		`{"error":{"message":"busy","code":529}}`:              modelcall.SignalOverloaded,
+		`{"error":{"message":"busy","code":503}}`:              modelcall.SignalOverloaded,
 		`{"error":{"message":"bad","code":"invalid_request"}}`: "",
 		`{"error":{"message":"bad","code":42}}`:                "",
 		`{"error":{"message":"bad","code":429.5}}`:             "",
