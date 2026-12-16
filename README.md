@@ -10,7 +10,8 @@ module github.com/Tim-Butterfield/modelcall
 
 **Status: v0.** The API is unstable and may change in any minor release until v1.0.0. The module has
 no third-party dependencies (standard library only) and requires Go 1.25 or later.
-[aimesh](https://github.com/Tim-Butterfield/aimesh) is its first consumer.
+[aimesh](https://github.com/Tim-Butterfield/aimesh) and
+[modelteam](https://github.com/Tim-Butterfield/modelteam) use it; see [Used by](#used-by).
 
 ## Install
 
@@ -22,52 +23,63 @@ Reference documentation: [pkg.go.dev/github.com/Tim-Butterfield/modelcall](https
 
 ## Quick start
 
-A Claude Code call that must be served by one concrete model:
+A complete program: a Claude Code call that must be served by one concrete model.
 
 ```go
+package main
+
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/Tim-Butterfield/modelcall"
 	"github.com/Tim-Butterfield/modelcall/shell"
 )
 
-a := shell.New(shell.Recipes()["claude-code"], "", 5*time.Minute) // "" = find `claude` on PATH
-res, err := modelcall.Invoke(ctx, a, modelcall.Call{
-	Model:  "claude-opus-4-8", // MatchExact is the zero value
-	Prompt: "Summarize RFC 9110 in one sentence.",
-})
-switch {
-case errors.Is(err, modelcall.ErrMismatch):
-	// proving evidence shows another model answered; res is still fully populated
-case err != nil:
-	// refused before sending (modelcall.ExitCodeRefused), could not start, timed out
-	// (ExitCodeTimeout) or cancelled (ExitCodeCanceled)
-case res.ExitCode != 0:
-	// the CLI failed; res.Signal may say why (SignalLoginRequired, SignalQuotaExhausted, ...)
-default:
-	answer := res.Payload // the unwrapped answer; Stdout keeps the raw envelope
-	_ = answer
-	_ = res.Identity.Status() // verified, ambiguous, ...
+func main() {
+	a := shell.New(shell.Recipes()["claude-code"], "", 5*time.Minute) // "" = find `claude` on PATH
+	res, err := modelcall.Invoke(context.Background(), a, modelcall.Call{
+		Model:  "claude-opus-4-8", // MatchExact is the zero value
+		Prompt: "Summarize RFC 9110 in one sentence.",
+	})
+	switch {
+	case errors.Is(err, modelcall.ErrMismatch):
+		// proving evidence shows another model answered; res is still fully populated
+		fmt.Println("served by", res.Identity.Served())
+	case err != nil:
+		// refused before sending (modelcall.ExitCodeRefused), could not start, timed out
+		// (ExitCodeTimeout) or cancelled (ExitCodeCanceled)
+		fmt.Println("error:", err)
+	case res.ExitCode != 0:
+		// the CLI failed; res.Signal may say why (SignalLoginRequired, SignalQuotaExhausted, ...)
+		fmt.Println("exit", res.ExitCode, res.Signal)
+	default:
+		// Payload is the unwrapped answer (Stdout keeps the raw envelope); the status is verified,
+		// ambiguous, ...
+		fmt.Printf("%s\n(%s)\n", res.Payload, res.Identity.Status())
+	}
 }
 ```
 
-A local OpenAI-compatible server (Ollama, LM Studio, vLLM, llama.cpp) on a loopback address, no key:
+The same call to a local OpenAI-compatible server (Ollama, LM Studio, vLLM, llama.cpp) on a loopback
+address, with no key, needs only a different adapter. Import
+`github.com/Tim-Butterfield/modelcall/httpapi` in place of `shell`, replace the first line of `main`
+with this one, and request a model the server has, such as `Model: "llama3.2"`:
 
 ```go
-import "github.com/Tim-Butterfield/modelcall/httpapi"
-
 a := httpapi.New(httpapi.OpenAICompatible("local", "http://127.0.0.1:11434/v1"), 2*time.Minute)
-res, err := modelcall.Invoke(ctx, a, modelcall.Call{Model: "llama3.2", Prompt: "Say hello."})
-// res.Payload is the answer text; res.Identity.Status() is "reported" (see below)
 ```
 
+Its identity status is `reported` (see below).
+
 Runnable versions of the first, using the scripted fake adapter so they run offline, are the `Example`
-functions in [`example_test.go`](example_test.go). The examples in
-[`httpapi/example_test.go`](httpapi/example_test.go) are compiled but not run by `go test`: running one
-contacts a real server (a local one on `127.0.0.1:11434`, Anthropic or OpenRouter).
+functions in [`example_test.go`](example_test.go); in a clone of this repo, `go test -run '^Example' -v .`
+runs them and checks their output. The examples in
+[`httpapi/example_test.go`](httpapi/example_test.go) are compiled but not run by `go test`, because
+they show configuration for a real server: a local one on `127.0.0.1:11434`, or Anthropic or OpenRouter
+with a key you supply.
 
 ## Packages
 
@@ -88,16 +100,19 @@ requested, and each status below is only as good as that report. Every call's
 `Result.Identity` records what was requested, what was actually sent (`Invoked`), what the evidence
 says served it (`Served`, with every `Candidates` claim), the evidence `Source`, and a `Status`:
 
-| Status | Meaning | Fails the call? |
-|---|---|---|
-| `verified` | Proving evidence: the sole or dominant producer satisfies the request. | no |
-| `observed` | Proving evidence, but nothing to judge it against (a selector without `Accept`, or no model requested). | no |
-| `ambiguous` | Proving evidence lists several producing models and the request can be neither confirmed nor ruled out. | no |
-| `mismatch` | Proving evidence: no producing model satisfies the request. | **yes** — `*MismatchError` |
-| `reported` | The executor or service named a model through a channel not shown to reflect substitution. | no |
-| `self_reported` | The model named itself. | no |
-| `accepted` | The executor accepted the selector and reported nothing else; no served model is recorded. | no |
-| `unknown` | No usable evidence. | no |
+| Status | Meaning | Fails the call? | Shown by |
+|---|---|---|---|
+| `verified` | Proving evidence: the sole or dominant producer satisfies the request. | no | [`TestGrok_RealEnvelopeVerifies`](shell/grok_test.go) |
+| `observed` | Proving evidence, but nothing to judge it against (a selector without `Accept`, or no model requested). | no | [`TestGrok_RealEnvelopeVerifies`](shell/grok_test.go), with no model requested |
+| `ambiguous` | Proving evidence lists several producing models and the request can be neither confirmed nor ruled out. | no | [`TestClaude_JudgedEndToEnd`](shell/shell_test.go) |
+| `mismatch` | Proving evidence: no producing model satisfies the request. | **yes** — `*MismatchError` | [`TestGrok_SubstitutionIsAMismatch`](shell/grok_test.go), [`ExampleMismatchError`](example_test.go) |
+| `reported` | The executor or service named a model through a channel not shown to reflect substitution. | no | [`TestGrok_CursorEnvelopeIsReported`](shell/grok_test.go), [`TestCopilot_RealAnswer`](shell/copilot_test.go) |
+| `self_reported` | The model named itself. | no | [`TestDevin_SelfReport`](shell/shell_test.go) |
+| `accepted` | The executor accepted the selector and reported nothing else; no served model is recorded. | no | [`TestInvoke_ConfigOptions_SelectsAndRecordsAcceptance`](acpagent/adapter_test.go) |
+| `unknown` | No usable evidence. | no | [`TestCodex_BannerIsNotIdentityEvidence`](shell/shell_test.go) |
+
+Each test named is one example of its status. [`TestFinish_TruthTable`](finish_test.go) checks the
+judge's rules for every status.
 
 **Exact or selector.** `MatchExact` (the zero value) says `Model` names one concrete model; it is
 compared with the served name after the adapter's lossless normalization (for example Claude Code's
@@ -134,6 +149,18 @@ another candidate has some), and `ambiguous` otherwise.
 **Empty model.** An empty `Call.Model` asks for the executor's default: shell recipes then pass no
 model flag. `ollama` has no default and refuses an empty model before spawning; the HTTP adapter
 refuses one because the service would pick a model itself.
+
+**How the model is passed.** Each adapter sends `Call.Model` in its executor's own form:
+
+| Adapter | Model passed as | Empty `Model` |
+|---|---|---|
+| `claude-code`, `copilot-cli`, `gemini-cli`, `agy-cli` | `--model <model>` | no flag: the CLI's default |
+| `codex-cli` | `-m <model>` | no flag: the CLI's default |
+| `grok-cli` | `-m <model>`; a name ending in an effort level is refused (see the effort table) | no flag: the CLI's default |
+| `devin-cli` | `--model <slug>`; a display name is rendered into a slug (see Devin model names) | no flag: the CLI's default |
+| `ollama` | `ollama run <tag>` | refused |
+| `anthropic`, `openai`, `openrouter`, `OpenAICompatible` | the request body's `model` | refused |
+| ACP agents | the session's model config option (`session/set_config_option`), or else `session/set_model`. The value must match one the agent offers, ignoring case; a request without a parameter suffix also matches the one offered variant whose base name equals it. Anything else is refused with `ErrModelUnavailable` before the prompt | the session's current model, recorded as `reported`; `unknown` if the agent names none |
 
 **Mismatch is an error.** `Invoke` returns a `*MismatchError` (which wraps `ErrMismatch`) for a proven
 mismatch, with the `Result` fully populated — output, payload, usage and identity — so you can record
@@ -181,6 +208,16 @@ A non-zero exit is not an error: it is `Result.ExitCode` with a nil error, for y
 `Result.Signal` is an advisory, heuristic hint; new values may appear. A timeout's error wraps
 `context.DeadlineExceeded` and a cancellation returns `context.Canceled`. A call that fails or is
 refused after validation still carries an `Identity` recording the request, with status `unknown`.
+
+Every adapter's `Timeout` defaults to 600 seconds. On a timeout or a cancellation of the caller's
+context, the result has `ExitCodeTimeout` (124) or `ExitCodeCanceled` (125), and each adapter stops
+its executor as follows:
+
+| Adapter | On timeout or cancellation |
+|---|---|
+| shell recipes | On Unix, the CLI's process group gets SIGTERM, and the CLI is force-killed after a short grace period; descendants are reached only on a best-effort basis. On Windows, only the CLI itself is killed, at once. |
+| ACP agents | As for shell recipes, except that on Unix the whole process group is force-killed after the grace period. The handshake before the prompt has its own limit, `StartupTimeout` (default 30 seconds); a handshake that stalls past it is a timeout. |
+| `anthropic`, `openai`, `openrouter`, `OpenAICompatible` | The HTTP request is cancelled. |
 
 The signals group by what an orchestrator does next:
 
@@ -234,6 +271,10 @@ yourself.
 | `ollama` (shell) | none beyond the tag we sent | accepted | `ollama run <tag>` runs the local tag it was given; the tag is never recorded as served. |
 | `agy-cli`, `devin-cli` (shell) | a JSON object in which the model names itself | self-report | Model-generated and never authoritative. Exists only when your prompt asks for it (see below). |
 | `codex-cli`, `gemini-cli` (shell) | — | none | The CLI reports nothing that reflects the served model (Codex's banner echoes the requested name even for a model that does not exist). |
+
+The [Grok identity case study](docs/grok-identity-case-study.md) shows how the `grok-cli` row was
+measured, and how those measurements shaped the identity rules, with the recordings and tests behind
+each step.
 
 **Self-report convention.** `agy-cli` and `devin-cli` read a self-report only when your prompt asks
 the model to answer with this wrapper around its result:
@@ -427,6 +468,21 @@ modelcall runs one call. It does not orchestrate several, retry, route or fall b
 keep sessions or conversation state, sandbox the executor, template prompts, or provide a
 configuration system or model catalog. Those belong to the application.
 
+## Used by
+
+Two public Go modules build their own policies on the same `Result`:
+
+- [aimesh](https://github.com/Tim-Butterfield/aimesh) runs reviews and explorations across models.
+  A proven mismatch (`ErrMismatch`) halts the run as a model fault. A weaker identity never discards
+  valid output: any other identity short of `verified` is recorded as a caveat on the output it
+  describes.
+- [modelteam](https://github.com/Tim-Butterfield/modelteam) pairs a lead model with cheaper worker
+  models. When a worker's model cannot be had (`ErrModelUnavailable`, or an exit with `quota_exhausted`,
+  `rate_limited`, `overloaded` or `model_invalid`), the next fallback configured for that worker takes
+  over. A proven mismatch never falls back: the run stops with it. Its spend totals cost, input tokens
+  and output tokens only over the calls that reported each, says how many did, and keeps the caller's
+  own price estimates apart.
+
 ## Development
 
 ```bash
@@ -434,7 +490,9 @@ go vet ./...
 go test -race ./...
 ```
 
-Tests are hermetic: they need no model CLI, network access or API key. Opt-in smoke tests re-check
+Tests are hermetic: they need no model CLI, network access or API key. Several replay output recorded
+from real CLI runs; [`shell/testdata/README.md`](shell/testdata/README.md) lists each recording and
+the tests that replay it. Opt-in smoke tests re-check
 measured behaviour against the real executor when asked:
 
 - `MODELCALL_OLLAMA_MODEL=<tag>`: a local ollama call.
